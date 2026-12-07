@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Credentials written while testing against a live Crucible
+admin.json
+selfhost.json

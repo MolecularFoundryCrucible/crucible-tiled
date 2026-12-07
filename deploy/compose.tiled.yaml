@@ -1,0 +1,46 @@
+# Adds crucible-tiled to crucible-selfhost's Docker Compose bundle, served at /tiled/.
+# Setup, with this file's absolute path: deploy/README.md. In the bundle's .env:
+#   COMPOSE_FILE=compose.yaml:/path/to/crucible-tiled/deploy/compose.tiled.yaml
+# and copy deploy/site-tiled.caddy into the bundle's local/ directory.
+#
+# crucible-tiled reads Crucible with each caller's own credential and copies files it serves
+# into the tiled-cache volume. It holds no database or storage credentials.
+
+services:
+  tiled:
+    image: ${CRUCIBLE_TILED_IMAGE:-crucible-tiled:dev}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      # The API's internal address: calls skip the proxy, which strips /api/v4 for the API anyway.
+      CRUCIBLE_URL: http://api:8000
+      # Signed download URLs carry the public address (http://localhost:8080 by default), which
+      # inside this container is the container itself. Connect to the proxy instead, keeping the
+      # Host header the URL was signed for. With a public HTTPS address that the container can
+      # reach, set CRUCIBLE_TILED_STORAGE_CONNECT_TO to an empty value.
+      CRUCIBLE_TILED_STORAGE_CONNECT_TO: ${CRUCIBLE_TILED_STORAGE_CONNECT_TO-localhost:${CRUCIBLE_HTTP_PORT:-8080}=proxy:80}
+      CRUCIBLE_TILED_CACHE_MAX: ${CRUCIBLE_TILED_CACHE_MAX:-80%}
+      CRUCIBLE_TILED_CACHE_LOW_WATER: ${CRUCIBLE_TILED_CACHE_LOW_WATER:-}
+      CRUCIBLE_TILED_CACHE_MIN_FREE: ${CRUCIBLE_TILED_CACHE_MIN_FREE:-1G}
+      WEB_CONCURRENCY: ${CRUCIBLE_TILED_WORKERS:-2}
+      # Served under /tiled: Tiled builds its links with this prefix.
+      UVICORN_ROOT_PATH: /tiled
+      # Only the proxy forwards requests here, so its forwarding headers are trusted.
+      UVICORN_FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - tiled-cache:/cache
+    networks: [crucible]
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  proxy:
+    environment:
+      CRUCIBLE_TILED_UPSTREAM: ${CRUCIBLE_TILED_UPSTREAM:-tiled:8000}
+
+volumes:
+  # Local copies of served files; safe to delete, they are downloaded again when needed.
+  tiled-cache:

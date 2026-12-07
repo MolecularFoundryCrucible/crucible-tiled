@@ -1,0 +1,172 @@
+"""A stand-in for the Crucible API: just the endpoints the tree calls, with per-user access.
+
+Signed download URLs point at /blobs/..., which serves Range requests, refuses HEAD
+(as a signed S3 GET URL does) and rejects requests without the signature.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import secrets
+
+import h5py
+import numpy
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+
+USERS = {"alice-key": "alice", "bob-key": "bob"}
+
+
+def make_h5(build) -> bytes:
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        build(f)
+    return buffer.getvalue()
+
+
+def _scan(f):
+    f.attrs["instrument"] = "hyperspec"
+    group = f.create_group("measurement")
+    group.attrs["exposure_s"] = 0.25
+    group.create_dataset("data", data=numpy.arange(600 * 400, dtype="float32").reshape(600, 400), chunks=(100, 100))
+    group.create_dataset("wavelengths", data=numpy.linspace(400, 800, 400))
+    f.create_dataset("settings/name", data="sample A")
+
+
+def _second(f):
+    f.create_dataset("image", data=numpy.ones((32, 32), dtype="uint16"))
+
+
+def make_tiff() -> bytes:
+    import tifffile
+
+    buffer = io.BytesIO()
+    tifffile.imwrite(buffer, numpy.arange(64 * 48, dtype="uint16").reshape(64, 48))
+    return buffer.getvalue()
+
+
+BLOBS = {
+    "file-scan": make_h5(_scan),
+    "file-second": make_h5(_second),
+    "file-notes": b"some notes",
+    "file-image": make_tiff(),
+    "file-table": b"x,y\n1,2\n3,4\n5,6\n",
+    "file-evil": make_h5(_second),
+    "file-b": make_h5(_second),
+}
+
+
+def _file(mfid, dataset_mfid, filename):
+    content = BLOBS[mfid]
+    return {
+        "mfid": mfid, "dataset_id": 1, "dataset_mfid": dataset_mfid, "filename": filename,
+        "storage_path": f"bucket/{dataset_mfid}/_files/{mfid}", "storage_backend": "s3", "store_id": "default",
+        "size": len(content), "sha256_hash": hashlib.sha256(content).hexdigest(),
+    }
+
+
+DATASETS = {
+    "ds-a": {
+        "record": {"unique_id": "ds-a", "public": False, "dataset_name": "Hyperspectral scan", "data_format": "ScopeFoundryH5",
+                   "measurement": "hyperspec", "scientific_metadata": {"temperature_K": 295}},
+        "files": [_file("file-scan", "ds-a", "scan.h5"), _file("file-notes", "ds-a", "notes.txt"), _file("file-second", "ds-a", "sub/second.h5"),
+                  _file("file-image", "ds-a", "image.tif"), _file("file-table", "ds-a", "table.csv"),
+                  _file("file-evil", "ds-a", "../ds-b/b.h5")],
+        "readers": {"alice"},
+    },
+    "ds-b": {
+        "record": {"unique_id": "ds-b", "public": False, "dataset_name": "Second sample", "data_format": "Other",
+                   "measurement": "imaging", "scientific_metadata": {}},
+        "files": [_file("file-b", "ds-b", "b.h5")],
+        "readers": {"alice", "bob"},
+    },
+}
+
+SIGNATURES: dict[str, str] = {}  # signature -> file mfid
+CALLS: list[tuple[str, str | None]] = []  # (path, user) for every API call
+
+app = FastAPI()
+
+
+def _user(authorization: str | None) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Not authenticated")
+    user = USERS.get(authorization.removeprefix("Bearer "))
+    if user is None:
+        raise HTTPException(401, "Invalid or expired API key.")
+    return user
+
+
+def _readable(user, mfid):
+    ds = DATASETS.get(mfid)
+    if ds is None or user not in ds["readers"]:
+        raise HTTPException(404 if ds is None else 403)
+    return ds
+
+
+@app.middleware("http")
+async def record(request: Request, call_next):
+    user = USERS.get((request.headers.get("authorization") or "").removeprefix("Bearer "))
+    if not request.url.path.startswith("/blobs"):
+        CALLS.append((request.url.path, user))
+    return await call_next(request)
+
+
+@app.get("/datasets")
+def list_datasets(offset: int = 0, limit: int = 100, include_total: bool = False, include_owner: bool = True,
+                  data_format: str | None = None, mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
+    user = _user(authorization)
+    rows = [d["record"] for d in DATASETS.values() if user in d["readers"]]
+    if data_format:
+        rows = [r for r in rows if r["data_format"] == data_format]
+    if mfid:
+        rows = [r for r in rows if r["unique_id"] in mfid]
+    rows = sorted(rows, key=lambda r: r["unique_id"], reverse=True)
+    return {"items": rows[offset : offset + limit], "total": len(rows) if include_total else None, "limit": limit, "offset": offset}
+
+
+@app.get("/datasets/search")
+def search(q: str, limit: int = 50, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    rows = [d["record"] for d in DATASETS.values() if user in d["readers"] and q.lower() in d["record"]["dataset_name"].lower()]
+    return {"items": rows[:limit], "limit": limit}
+
+
+@app.get("/datasets/{mfid}")
+def get_dataset(mfid: str, authorization: str | None = Header(None)):
+    return _readable(_user(authorization), mfid)["record"]
+
+
+@app.get("/datasets/{mfid}/files")
+def files(mfid: str, authorization: str | None = Header(None)):
+    return _readable(_user(authorization), mfid)["files"]
+
+
+@app.get("/files/{file_mfid}/download_link")
+def download_link(file_mfid: str, request: Request, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    for ds in DATASETS.values():
+        if any(f["mfid"] == file_mfid for f in ds["files"]):
+            _readable(user, ds["record"]["unique_id"])
+            signature = secrets.token_hex(8)
+            SIGNATURES[signature] = file_mfid
+            return {"url": f"{request.base_url}blobs/{file_mfid}?sig={signature}", "expires_in": 3600}
+    raise HTTPException(404)
+
+
+@app.head("/blobs/{file_mfid}")
+def blob_head(file_mfid: str):
+    raise HTTPException(403, "SignatureDoesNotMatch")
+
+
+@app.get("/blobs/{file_mfid}")
+def blob(file_mfid: str, sig: str, range: str | None = Header(None)):
+    if SIGNATURES.get(sig) != file_mfid:
+        raise HTTPException(403, "SignatureDoesNotMatch")
+    content = BLOBS[file_mfid]
+    if range is None:
+        return Response(content, media_type="application/octet-stream")
+    start, end = range.removeprefix("bytes=").split("-")
+    start, end = int(start), min(int(end), len(content) - 1)
+    return Response(content[start : end + 1], status_code=206, media_type="application/octet-stream",
+                    headers={"Content-Range": f"bytes {start}-{end}/{len(content)}"})

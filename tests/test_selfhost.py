@@ -1,0 +1,205 @@
+"""Live tests against a real Crucible deployment (e.g. crucible-selfhost's compose bundle).
+
+Skipped unless CRUCIBLE_SELFHOST_CONFIG names the JSON written by scripts/seed_selfhost.py:
+
+    CRUCIBLE_SELFHOST_CONFIG=/path/selfhost.json uv run pytest tests/test_selfhost.py -v
+
+By default the tests start crucible-tiled in this process. With CRUCIBLE_TILED_URL they test a
+running service instead, e.g. the container from deploy/compose.tiled.yaml:
+
+    CRUCIBLE_TILED_URL=http://localhost:8080/tiled CRUCIBLE_SELFHOST_CONFIG=... uv run pytest tests/test_selfhost.py
+
+Uses real Crucible API keys (crucible_…), real OAuth access tokens from the
+nano-crucible sign-in flow, real permission grants, and real signed URLs to the
+deployment's object store.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+from pathlib import Path
+
+import h5py
+import httpx
+import numpy
+import pytest
+import uvicorn
+
+from tiled.client import from_uri
+from tiled.queries import Eq, FullText
+from tiled.server.simple import ThreadedServer
+
+from crucible_tiled.app import create_app
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import seed_selfhost  # noqa: E402
+
+CONFIG = os.environ.get("CRUCIBLE_SELFHOST_CONFIG")
+EXTERNAL_URL = os.environ.get("CRUCIBLE_TILED_URL")
+pytestmark = pytest.mark.skipif(not CONFIG, reason="set CRUCIBLE_SELFHOST_CONFIG to run against a live Crucible")
+
+
+@pytest.fixture(scope="module")
+def cfg():
+    return json.loads(Path(CONFIG).read_text())
+
+
+@pytest.fixture(scope="module")
+def tiled_app(cfg, tmp_path_factory):
+    if EXTERNAL_URL:
+        yield None
+        return
+    app = create_app(cfg["api_url"], cache_dir=str(tmp_path_factory.mktemp("cache")), min_free_bytes=0)
+    with ThreadedServer(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")).run_in_thread() as url:
+        app.url = url
+        yield app
+
+
+@pytest.fixture(scope="module")
+def url(tiled_app):
+    return EXTERNAL_URL.rstrip("/") if EXTERNAL_URL else tiled_app.url
+
+
+@pytest.fixture
+def in_process(tiled_app):
+    if tiled_app is None:
+        pytest.skip("inspects the cache of an in-process server")
+    return tiled_app
+
+
+@pytest.fixture(scope="module")
+def admin(cfg):
+    return seed_selfhost.Crucible(cfg["api_url"], cfg["admin_key"])
+
+
+def api_get(url, path, credential):
+    return httpx.get(f"{url}/api/v1/{path}", headers={"Authorization": f"Bearer {credential}"}, timeout=60)
+
+
+# --- credentials ----------------------------------------------------------------------
+
+def test_api_key_works_with_the_tiled_client(url, cfg):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    assert {cfg["dataset_a"], cfg["dataset_b"]} <= set(c["datasets"])
+
+
+@pytest.mark.parametrize("how", ["bearer", "apikey", "query"])
+def test_every_credential_form_works(url, cfg, how):
+    key = cfg["reader_key"]
+    kwargs = {
+        "bearer": {"headers": {"Authorization": f"Bearer {key}"}},
+        "apikey": {"headers": {"Authorization": f"Apikey {key}"}},
+        "query": {"params": {"api_key": key}},
+    }[how]
+    response = httpx.get(f"{url}/api/v1/search/datasets", timeout=60, **kwargs)
+    assert response.status_code == 200
+    assert [d["id"] for d in response.json()["data"]] == [cfg["dataset_b"]]
+    assert key not in response.text
+
+
+def test_nano_crucible_sign_in_token_works(url, cfg):
+    if not cfg.get("admin_password"):
+        pytest.skip("seed was run without the password link")
+    tokens = seed_selfhost.sign_in(cfg["api_url"], cfg["admin_username"], cfg["admin_password"])
+    c = from_uri(url, api_key=tokens["access_token"])
+    assert cfg["dataset_a"] in set(c["datasets"])
+    assert tokens["expires_in"] <= 900  # why API keys suit long Tiled sessions better
+
+
+def test_missing_or_bad_credential_is_401(url):
+    assert httpx.get(f"{url}/api/v1/search/datasets", timeout=60).status_code == 401
+    assert httpx.get(f"{url}/api/v1/search/datasets", headers={"Authorization": "Bearer crucible_not-a-key"}, timeout=60).status_code == 401
+
+
+# --- permissions ----------------------------------------------------------------------
+
+def test_reader_sees_only_what_is_shared(url, cfg):
+    reader = from_uri(url, api_key=cfg["reader_key"])
+    assert list(reader["datasets"]) == [cfg["dataset_b"]]
+    with pytest.raises(KeyError):
+        reader["datasets"][cfg["dataset_a"]]
+    for path in (f"metadata/datasets/{cfg['dataset_a']}",
+                 f"array/full/datasets/{cfg['dataset_a']}/scan.h5/measurement/hyperspec_map/spec_map"):
+        assert api_get(url, path, cfg["reader_key"]).status_code == 404
+
+
+def test_revoked_access_applies_at_once_despite_local_copy(url, cfg, admin):
+    path = f"array/full/datasets/{cfg['dataset_b']}/b.h5/image"
+    assert api_get(url, path, cfg["reader_key"]).status_code == 200  # now cached on disk
+    admin.call("DELETE", f"/resources/{cfg['dataset_b']}/access/users/{cfg['reader_name']}")
+    try:
+        assert api_get(url, path, cfg["reader_key"]).status_code == 404
+    finally:
+        admin.call("PUT", f"/resources/{cfg['dataset_b']}/access/users/{cfg['reader_name']}", {"permission": "viewer"})
+    assert api_get(url, path, cfg["reader_key"]).status_code == 200
+
+
+# --- data -----------------------------------------------------------------------------
+
+def test_metadata(url, cfg):
+    a = from_uri(url, api_key=cfg["admin_key"])["datasets"][cfg["dataset_a"]]
+    assert a.metadata["crucible"]["data_format"] == "ScopeFoundryH5"
+    assert a.metadata["scientific_metadata"] == {"temperature_K": 295, "objective": "100x"}
+    assert {f["filename"]: f["served"] for f in a.metadata["files"]} == {
+        "scan.h5": True, "images/frame.tif": True, "table.csv": True, "notes.txt": False}
+    assert sorted(a) == ["images", "scan.h5", "table.csv"]
+    scan = a["scan.h5"]
+    assert scan.metadata["ScopeFoundry_type"] == "Measurement"
+    assert scan["measurement/hyperspec_map"].metadata["exposure_s"] == 0.25
+    assert sorted(scan["hardware"]) == [f"device{i}" for i in range(5)]
+
+
+def test_hdf5_slicing(url, cfg):
+    arr = from_uri(url, api_key=cfg["admin_key"])[f"datasets/{cfg['dataset_a']}/scan.h5/measurement/hyperspec_map/spec_map"]
+    expected = numpy.arange(20 * 30 * 64, dtype="float32").reshape(20, 30, 64)
+    assert arr.shape == (20, 30, 64) and arr.dtype == numpy.float32
+    numpy.testing.assert_array_equal(arr[2, 3, :], expected[2, 3, :])
+    numpy.testing.assert_array_equal(arr[:, :, 10], expected[:, :, 10])
+    numpy.testing.assert_array_equal(arr.read(), expected)
+
+
+def test_tiff_and_csv(url, cfg):
+    a = from_uri(url, api_key=cfg["admin_key"])["datasets"][cfg["dataset_a"]]
+    numpy.testing.assert_array_equal(a["images"]["frame.tif"].read(), numpy.arange(64 * 48, dtype="uint16").reshape(64, 48))
+    assert a["table.csv"].read().to_dict("list") == {"x": [1, 3, 5], "y": [2, 4, 6]}
+
+
+def test_search(url, cfg):
+    datasets = from_uri(url, api_key=cfg["admin_key"])["datasets"]
+    assert cfg["dataset_a"] in set(datasets.search(Eq("crucible.data_format", "ScopeFoundryH5")))
+    assert cfg["dataset_b"] not in set(datasets.search(Eq("crucible.data_format", "ScopeFoundryH5")))
+    assert cfg["dataset_b"] in set(datasets.search(FullText("Shared image")))
+    reader = from_uri(url, api_key=cfg["reader_key"])["datasets"]
+    assert cfg["dataset_a"] not in set(reader.search(FullText("Hyperspectral")))
+
+
+# --- the local cache ------------------------------------------------------------------
+
+def test_file_is_copied_once_and_shared_by_permitted_callers(in_process, url, cfg):
+    tiled_app = in_process
+    stats = tiled_app.tree._ctx.cache.stats
+    path = f"array/full/datasets/{cfg['dataset_b']}/b.h5/image"
+    cache = tiled_app.tree._ctx.cache
+    for p, _, _ in cache._scan()[0]:
+        cache._evict(p)
+    before = stats.downloads
+    assert api_get(url, path, cfg["admin_key"]).status_code == 200
+    assert api_get(url, path, cfg["reader_key"]).status_code == 200
+    assert api_get(url, path, cfg["admin_key"]).status_code == 200
+    assert stats.downloads - before == 1
+
+
+def test_replaced_file_is_served_fresh(url, cfg, admin):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.ones((32, 32), dtype="uint16"))
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        f.create_dataset("image", data=numpy.full((32, 32), 7, dtype="uint16"))
+    admin.upload(cfg["dataset_b"], "b.h5", buffer.getvalue(), replace_file_mfid=cfg["files_b"]["b.h5"])
+    try:
+        numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.full((32, 32), 7, dtype="uint16"))
+    finally:
+        admin.upload(cfg["dataset_b"], "b.h5", seed_selfhost.small_h5(), replace_file_mfid=cfg["files_b"]["b.h5"])

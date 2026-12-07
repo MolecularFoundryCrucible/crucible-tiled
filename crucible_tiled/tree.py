@@ -1,0 +1,388 @@
+"""The Tiled tree that presents Crucible, read live through Crucible's REST API.
+
+    /                                   CrucibleTree
+      datasets/                         DatasetsContainer   (GET /datasets, searchable)
+        {dataset mfid}/                 DatasetNode         (GET /datasets/{mfid} + /files)
+          {directory}/ ...              DirectoryNode       (from the files' relative paths)
+            {file}/                     Tiled's own adapter for the file type, reading a
+                                        local copy (see local_cache.py)
+
+Every Crucible call is made with the caller's own credential (see credentials.py),
+so Crucible's permission checks decide what each caller can see. Tiled's own
+access-control layer is not used. A node is only ever created from Crucible
+responses obtained with the credential of the request it serves. The only thing
+kept between requests is the local copy of each file's bytes, and it is only
+reached through such a node.
+
+Container methods that need Crucible are async (lookup_adapter, keys_page,
+items_page, exact_len): Tiled awaits those. The sync methods (metadata,
+structure, keys, __getitem__ for directories) only return data the node was
+created with.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import posixpath
+from dataclasses import dataclass
+
+import anyio
+import httpx
+from fastapi import HTTPException
+
+from tiled.adapters.container import ContainerAdapter
+from tiled.mimetypes import DEFAULT_ADAPTERS_BY_MIMETYPE, DEFAULT_MIMETYPES_BY_FILE_EXT, ZARR_MIMETYPE
+from tiled.queries import Eq, FullText, In, QueryValueError
+from tiled.server.core import NoEntry
+from tiled.structures.container import ContainerStructure
+from tiled.utils import ensure_uri
+
+from .credentials import current_credential
+from .crucible import CrucibleClient, CrucibleNotFound
+from .local_cache import CacheFull, FileTooLarge, LocalFileCache, safe_relative_path
+
+# Extensions Tiled does not map itself, added to its DEFAULT_MIMETYPES_BY_FILE_EXT.
+EXTRA_MIMETYPES_BY_FILE_EXT = {
+    ".emd": "application/x-hdf5",  # Velox EMD
+    ".he5": "application/x-hdf5",
+    ".nx5": "application/x-hdf5",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+# Not served: raw bytes are what Crucible's download links are for, and a zarr
+# store is a directory of many files.
+SKIPPED_MIMETYPES = {None, "application/octet-stream", ZARR_MIMETYPE}
+
+# Tiled Eq/In keys that map onto GET /datasets filter parameters. A key may also be
+# written with the "crucible." prefix, matching where these fields sit in the metadata.
+FILTER_FIELDS = {
+    "dataset_name", "data_format", "data_type", "measurement", "session_name",
+    "keyword", "public", "instrument_mfid", "instrument_id", "project_mfid",
+    "project_id", "sample_mfid",
+}
+# Fields kept from a Crucible dataset record in a node's "crucible" metadata.
+DATASET_FIELDS = (
+    "unique_id", "dataset_name", "public", "timestamp", "size", "data_format",
+    "measurement", "data_type", "session_name", "instrument", "project",
+    "creation_time", "modification_time",
+)
+
+
+@dataclass
+class Context:
+    client: CrucibleClient
+    cache: LocalFileCache
+
+
+async def _crucible(coro):
+    """Await a Crucible call, mapping its failures onto Tiled's responses."""
+    try:
+        return await coro
+    except CrucibleNotFound as err:
+        raise NoEntry(err.args) from None
+    except PermissionError:
+        raise HTTPException(status_code=401, detail="Crucible rejected the credential. Send a valid Crucible API key or access token.") from None
+
+
+class _StaticContainer(ContainerAdapter):
+    """Shared plumbing for containers whose children are known when they are created."""
+
+    def __init__(self, keys: list[str], metadata: dict | None = None):
+        self._keys = keys
+        super().__init__(ContainerStructure(keys=keys), metadata=metadata)
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+    def keys(self):
+        return list(self._keys)
+
+    def search(self, query):
+        raise QueryValueError(f"{type(self).__name__} does not support search.")
+
+    # Paging through lookup_adapter keeps all opening of files async.
+    async def cursor_for_offset(self, offset):
+        return str(offset or 0)
+
+    async def keys_page(self, cursor, limit):
+        start = int(cursor or 0)
+        keys = self._keys[start : start + limit]
+        return keys, (str(start + limit) if start + limit < len(self._keys) else None)
+
+    async def items_page(self, cursor, limit):
+        keys, next_cursor = await self.keys_page(cursor, limit)
+        values = await asyncio.gather(*(self.lookup_adapter([key]) for key in keys))
+        return list(zip(keys, values)), next_cursor
+
+    async def exact_len(self):
+        return len(self._keys)
+
+    async def lookup_adapter(self, segments):
+        node = self
+        for segment in segments:
+            if hasattr(node, "_child"):
+                node = await node._child(segment)
+            elif hasattr(node, "lookup_adapter"):
+                node = await node.lookup_adapter([segment])
+            else:  # inside a file: Tiled's adapter for it
+                try:
+                    node = node[segment]
+                except KeyError:
+                    raise NoEntry([segment]) from None
+        return node
+
+    def __getitem__(self, key):
+        raise KeyError(key)  # Tiled uses lookup_adapter on these containers
+
+    async def _child(self, key):
+        raise NoEntry([key])
+
+
+class CrucibleTree(_StaticContainer):
+    """The root. Mount it in Tiled config as ``tree: crucible_tiled.tree:CrucibleTree``."""
+
+    def __init__(self, crucible_url: str, cache_dir: str, *, max_bytes="80%", low_water_bytes=None,
+                 min_free_bytes="1G", storage_connect_to=None, transport=None):
+        self._ctx = Context(
+            client=CrucibleClient(crucible_url, transport=transport),
+            cache=LocalFileCache(cache_dir, max_bytes=max_bytes, low_water_bytes=low_water_bytes, min_free_bytes=min_free_bytes,
+                                 connect_to=storage_connect_to),
+        )
+        super().__init__(["datasets"], metadata={"crucible_url": crucible_url})
+
+    async def _child(self, key):
+        if key == "datasets":
+            return DatasetsContainer(self._ctx, current_credential())
+        raise NoEntry([key])
+
+
+class DatasetsContainer(ContainerAdapter):
+    """The datasets this caller can read, as Crucible lists them."""
+
+    def __init__(self, context: Context, credential: str | None, filters: dict | None = None, text: str | None = None):
+        self._ctx = context
+        self.credential = credential
+        self.filters = filters or {}
+        self.text = text
+        super().__init__(ContainerStructure(keys=[]), metadata={})
+
+    # --- search -------------------------------------------------------------------
+    def search(self, query):
+        if isinstance(query, FullText):
+            if self.filters or self.text:
+                raise QueryValueError("In this spike, a full-text query cannot be combined with other queries.")
+            return DatasetsContainer(self._ctx, self.credential, text=query.text)
+        if self.text:
+            raise QueryValueError("In this spike, a full-text query cannot be combined with other queries.")
+        if isinstance(query, (Eq, In)):
+            key = query.key.removeprefix("crucible.")
+            if key not in FILTER_FIELDS:
+                raise QueryValueError(f"Cannot filter datasets on {query.key!r}. Supported keys: {sorted(FILTER_FIELDS)}")
+            if key in self.filters:
+                raise QueryValueError(f"Only one filter on {key!r} is supported.")
+            if isinstance(query, In):
+                if len(query.value) != 1:
+                    raise QueryValueError("In this spike, In() takes exactly one value.")
+                value = query.value[0]
+            else:
+                value = query.value
+            if isinstance(value, bool):
+                value = str(value).lower()
+            return DatasetsContainer(self._ctx, self.credential, {**self.filters, key: value})
+        raise QueryValueError(f"Query type {type(query).__name__} is not supported on Crucible datasets.")
+
+    # --- listing --------------------------------------------------------------------
+    async def _text_results(self):
+        return await _crucible(self._ctx.client.search_datasets(self.credential, self.text))
+
+    async def exact_len(self):
+        if self.text:
+            return len(await self._text_results())
+        page = await _crucible(self._ctx.client.list_datasets(self.credential, offset=0, limit=1, filters=self.filters, include_total=True))
+        return page.total
+
+    async def cursor_for_offset(self, offset):
+        return str(offset or 0)
+
+    async def _page(self, cursor, limit):
+        start = int(cursor or 0)
+        if self.text:
+            records = (await self._text_results())[start : start + limit]
+            more = False
+        else:
+            page = await _crucible(self._ctx.client.list_datasets(self.credential, offset=start, limit=limit, filters=self.filters, include_total=False))
+            records = page.items
+            more = len(records) == limit
+        return records, (str(start + limit) if more else None)
+
+    async def keys_page(self, cursor, limit):
+        records, next_cursor = await self._page(cursor, limit)
+        return [r["unique_id"] for r in records], next_cursor
+
+    async def items_page(self, cursor, limit):
+        records, next_cursor = await self._page(cursor, limit)
+        nodes = await asyncio.gather(*(self._dataset_node(r["unique_id"]) for r in records))
+        return [(n.mfid, n) for n in nodes], next_cursor
+
+    async def lookup_adapter(self, segments):
+        mfid, *rest = segments
+        if self.filters or self.text:
+            # Reached through a search: the dataset must also match the search.
+            if self.text:
+                matches = {r["unique_id"] for r in await self._text_results()}
+            else:
+                page = await _crucible(self._ctx.client.list_datasets(
+                    self.credential, offset=0, limit=1, filters={**self.filters, "mfid": mfid}, include_total=False))
+                matches = {r["unique_id"] for r in page.items}
+            if mfid not in matches:
+                raise NoEntry(segments)
+        node = await self._dataset_node(mfid)
+        return await node.lookup_adapter(rest) if rest else node
+
+    async def _dataset_node(self, mfid):
+        client = self._ctx.client
+        dataset, files = await asyncio.gather(
+            _crucible(client.get_dataset(self.credential, mfid)),
+            _crucible(client.list_files(self.credential, mfid)),
+        )
+        return DatasetNode(self._ctx, self.credential, dataset, files)
+
+    def __getitem__(self, key):
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0  # Tiled calls exact_len instead
+
+
+class FileRef:
+    """A leaf of the file tree: one Crucible file record and the Tiled mimetype to read it as."""
+
+    def __init__(self, record: dict, mimetype: str):
+        self.record = record
+        self.mimetype = mimetype
+
+
+def mimetype_for(filename: str) -> str | None:
+    """The Tiled mimetype for a filename, or None if no Tiled adapter reads single files of this kind."""
+    ext = posixpath.splitext(filename)[1].lower()
+    mimetype = EXTRA_MIMETYPES_BY_FILE_EXT.get(ext) or DEFAULT_MIMETYPES_BY_FILE_EXT.get(ext) or mimetypes.guess_type(filename)[0]
+    if mimetype in SKIPPED_MIMETYPES or mimetype not in DEFAULT_ADAPTERS_BY_MIMETYPE:
+        return None
+    return mimetype
+
+
+def _file_tree(files: list[dict]) -> dict:
+    """Nest servable files by their relative paths: {"dir": {"a.h5": FileRef}}."""
+    root: dict = {}
+    for record in files:
+        if not record.get("store_id"):
+            continue  # catalog-only record: nothing stored to read
+        try:
+            path = safe_relative_path(record["filename"])
+        except ValueError:
+            continue  # never let a filename point outside its dataset's cache directory
+        mimetype = mimetype_for(path.name)
+        if mimetype is None:
+            continue
+        *dirs, name = path.parts
+        node = root
+        for d in dirs:
+            node = node.setdefault(d, {})
+            if not isinstance(node, dict):
+                break
+        else:
+            node[name] = FileRef(record, mimetype)
+    return root
+
+
+class DirectoryNode(_StaticContainer):
+    def __init__(self, context, credential, dataset_mfid: str, tree: dict, metadata: dict | None = None):
+        self._ctx = context
+        self.credential = credential
+        self.dataset_mfid = dataset_mfid
+        self._tree = tree
+        super().__init__(sorted(tree), metadata=metadata or {})
+
+    async def _child(self, key):
+        if key not in self._tree:
+            raise NoEntry([key])
+        child = self._tree[key]
+        if isinstance(child, dict):
+            return DirectoryNode(self._ctx, self.credential, self.dataset_mfid, child)
+        return await open_file(self._ctx, self.credential, self.dataset_mfid, child)
+
+
+class DatasetNode(DirectoryNode):
+    def __init__(self, context, credential, dataset: dict, files: list[dict]):
+        self.mfid = dataset["unique_id"]
+        tree = _file_tree(files)
+        served = {ref.record["mfid"] for ref in _iter_files(tree)}
+        metadata = {
+            "crucible": {k: dataset.get(k) for k in DATASET_FIELDS},
+            "scientific_metadata": dataset.get("scientific_metadata") or {},
+            "files": [
+                {"filename": f["filename"], "mfid": f["mfid"], "size": f["size"], "sha256": f["sha256_hash"], "served": f["mfid"] in served}
+                for f in files
+            ],
+        }
+        super().__init__(context, credential, self.mfid, tree, metadata)
+
+
+def _iter_files(tree: dict):
+    for value in tree.values():
+        if isinstance(value, FileRef):
+            yield value
+        else:
+            yield from _iter_files(value)
+
+
+async def open_file(context: Context, credential, dataset_mfid: str, ref: FileRef):
+    """Open a file the caller has just been allowed to see, downloading it first if needed.
+
+    The caller's access was checked when their dataset node was built from Crucible's
+    responses. A local copy is only reached through that node, so a cached copy is
+    never served to someone Crucible did not just list the file for.
+    """
+    cache = context.cache
+    record = ref.record
+    for attempt in range(2):
+        path = await anyio.to_thread.run_sync(cache.lookup, dataset_mfid, record)
+        if path is None:
+            url, _ = await _crucible(context.client.download_link(credential, record["mfid"]))
+            if not url:
+                raise NoEntry([record["filename"]])
+            try:
+                path = await anyio.to_thread.run_sync(cache.fetch, dataset_mfid, record, url)
+            except FileTooLarge as err:
+                raise HTTPException(status_code=507, detail=str(err)) from None
+            except CacheFull as err:
+                raise HTTPException(status_code=503, detail=str(err), headers={"Retry-After": "30"}) from None
+            except (OSError, httpx.HTTPError) as err:
+                raise HTTPException(status_code=502, detail=f"Could not copy {record['filename']} from storage: {err}") from None
+        try:
+            return await anyio.to_thread.run_sync(_open_adapter, cache, dataset_mfid, ref, path)
+        except FileNotFoundError:
+            if attempt:  # evicted twice in a row: the cache is badly undersized
+                raise HTTPException(status_code=503, detail="File was evicted while opening; try again.", headers={"Retry-After": "5"}) from None
+            # Evicted between lookup and open: download it again.
+
+
+def _open_adapter(cache: LocalFileCache, dataset_mfid: str, ref: FileRef, path):
+    adapter_class = DEFAULT_ADAPTERS_BY_MIMETYPE[ref.mimetype]
+    kwargs = {}
+    if getattr(adapter_class, "accepts_readable_directories", False):
+        # HDF5 external links and virtual datasets may only reach this dataset's files.
+        kwargs["readable_directories"] = [str(cache.dataset_dir(dataset_mfid))]
+    try:
+        return adapter_class.from_uris(ensure_uri(str(path)), **kwargs)
+    except FileNotFoundError:
+        raise
+    except Exception as err:
+        raise HTTPException(status_code=502, detail=f"Could not read {ref.record['filename']} as {ref.mimetype}: {err}") from None

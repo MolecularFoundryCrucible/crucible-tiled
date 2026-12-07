@@ -1,0 +1,139 @@
+# crucible-tiled (spike)
+
+This spike serves Crucible datasets through [Tiled](https://github.com/bluesky/tiled). Tiled reads Crucible **live through its REST API** using **each caller's own Crucible credential**, so Crucible's permission checks decide what each caller can see. There is no metadata sync and no copy of permissions in Tiled.
+
+On first access, each file is **copied from object storage to a local cache on the Tiled VM** and read with **Tiled's own adapters**: HDF5, TIFF, CSV, Parquet, Excel, NPY, NetCDF, and the rest of Tiled's formats. The cache has a size budget and evicts the least recently used copies when it fills.
+
+```python
+from tiled.client import from_uri
+c = from_uri("http://localhost:8000", api_key=CRUCIBLE_API_KEY)   # an ordinary Crucible API key
+ds = c["datasets"]["<dataset mfid>"]
+ds.metadata["scientific_metadata"]
+ds["scan.h5"]["measurement/hyperspec/spec_map"][50, 50, :]
+ds["image.tif"].read()
+```
+
+## Run
+
+```bash
+uv sync --group dev
+uv run pytest                     # unit tests for the cache, and end-to-end tests against a fake Crucible
+uv run python scripts/measure.py  # Crucible calls and timings per operation, cold and warm
+
+CRUCIBLE_URL=https://crucible.lbl.gov/api/v4 CRUCIBLE_TILED_CACHE_DIR=/var/cache/crucible-tiled \
+  uv run uvicorn --factory crucible_tiled.app:create_app --port 8000
+```
+
+As a container, or as a service in crucible-selfhost's Docker Compose bundle at `/tiled/`: see [deploy/README.md](deploy/README.md) (`Dockerfile`, `deploy/compose.tiled.yaml`, `deploy/site-tiled.caddy`).
+
+Tiled is pinned to the 0.2.23 release. To work against a local Tiled checkout, run `uv add --editable ../tiled`.
+
+### Against a real Crucible (crucible-selfhost)
+
+`tests/test_selfhost.py` runs against a live deployment and is skipped unless `CRUCIBLE_SELFHOST_CONFIG` is set. With the compose bundle from [crucible-selfhost](../crucible-selfhost/compose/README.md):
+
+```bash
+# in a copy of crucible-selfhost/compose, after its quick-start steps 1–3 (secrets, .env, docker compose up)
+docker compose run --rm -T api python -m app.cli admin create --first-name Tiled --last-name Tester --no-input > admin.json
+
+# in crucible-tiled
+uv run python scripts/seed_selfhost.py --api-url http://localhost:8080/api/v4 --admin-key-file admin.json --out selfhost.json
+CRUCIBLE_SELFHOST_CONFIG=selfhost.json uv run pytest tests/test_selfhost.py -v
+```
+
+The seed creates a project and two datasets:
+- **A:** private to the administrator. It holds an HDF5 file shaped like a ScopeFoundry file, a TIFF, a CSV and a text file.
+- **B:** shared at `viewer` with a new service account that has no platform role.
+
+If `admin.json` still has its one-time password link, the seed also sets the administrator's password. The tests then sign in the way nano-crucible does and use a real OAuth access token. `admin.json` and `selfhost.json` hold credentials, so keep them out of git and synced folders.
+
+The tests cover:
+- **Credentials:** a real `crucible_` API key through the Tiled client, as `Bearer`, as `Apikey` and as `?api_key=`; a nano-crucible sign-in token; 401 for a missing or bad credential.
+- **Permissions:** the reader sees only dataset B and gets 404 for dataset A, including direct data URLs. Revoking the reader's grant applies at once while the copy is still cached.
+- **Data:** HDF5 metadata and slices, TIFF, CSV, and search through the real `GET /datasets` and `/datasets/search`.
+- **The cache:** a file is copied once and served to every caller who is allowed to read it. A file replaced in Crucible is served fresh.
+
+Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80%`).
+
+| Setting | Meaning |
+|---|---|
+| `CRUCIBLE_URL` | Crucible API base URL: `https://host/api/v4`, or an internal address such as `http://api:8000` |
+| `CRUCIBLE_TILED_CACHE_DIR` | Where local copies are kept (required) |
+| `CRUCIBLE_TILED_CACHE_MAX` | Cache budget. Default `80%` |
+| `CRUCIBLE_TILED_CACHE_LOW_WATER` | When the budget is reached, evict down to this. Default ⅞ of the budget (70% of the volume) |
+| `CRUCIBLE_TILED_CACHE_MIN_FREE` | Free space the volume must keep, whatever else uses it. Default `1G` |
+| `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | Optional `host:port=host:port`. Downloads signed URLs for the first address by connecting to the second, keeping the `Host` header (see deploy/README.md) |
+
+## How it works
+
+- **`credentials.py`** is an ASGI middleware in front of Tiled. It takes the Crucible credential from `Authorization: Bearer …`, from `Authorization: Apikey …` (which is how the Tiled client sends `api_key=`), or from `?api_key=`. It holds the credential in a context variable for the request and removes it before Tiled sees the request. It also marks every response `Cache-Control: private, no-store` and `Vary: Authorization`.
+- **`app.py`** calls Tiled's `build_app` with `allow_anonymous_access=True`. Tiled runs with no authentication and no access policy of its own.
+- **`tree.py`** defines `CrucibleTree` (`/datasets/{mfid}/{dir}/{file}/…`). Each node is created from Crucible responses fetched with the caller's credential:
+  - Crucible answers 403 or 404 → Tiled returns 404.
+  - Crucible answers 401 → Tiled returns 401.
+  - A file is only reached through its dataset's node. So a local copy is only served to a caller Crucible has just listed the file for, and lost access applies on the next request.
+- **Files.** A file becomes a node when Tiled has an adapter for its extension: Tiled's own extension table plus `.emd`, `.he5`, `.nx5`, `.tif` and `.tiff`. Raw bytes and zarr directories are skipped. A filename that would point outside its dataset (`../x`) is never served. The dataset's `files` metadata lists every file and says whether it is served.
+- **Search** supports:
+  - `Eq` and `In` (one value) on the `GET /datasets` filter fields, with or without the `crucible.` prefix.
+  - `FullText`, which goes to `GET /datasets/search`.
+
+  Any other query returns a 400.
+- **`local_cache.py`** is the cache. Its module docstring gives the full design.
+
+### The cache
+
+```
+{cache}/datasets/{dataset mfid}/{relative filename}   copies; Tiled's adapters open these
+{cache}/meta/{dataset mfid}/{file mfid}.json          sha256, size and path of each copy
+{cache}/partial/  {cache}/reservations/  {cache}/locks/
+```
+
+- **When a copy is used.** It is current when its sha256 and size match Crucible's file record. Otherwise the file is downloaded from a signed URL, checked against the sha256, and renamed into place. Requests already reading an old copy keep their open handle.
+- **Budget and eviction.** Before downloading, the file's size (known from Crucible's record) is reserved. If copies plus reservations would exceed the budget, or the volume would drop below its minimum free space, the least recently used copies are evicted until usage plus the new file fits under the low-water mark. Reservations are never evicted. Those left by processes that are no longer running are cleared. A file larger than the whole budget gets a **507**. If the space can't be freed because other downloads hold it, the response is a **503** with `Retry-After`.
+- **Last use** is the copy's mtime, which the cache sets itself at most once a minute per file. It survives restarts and doesn't depend on the volume's atime setting.
+- **Several processes on one VM.** Reserving and evicting run under a `flock` on the cache directory. Each file downloads under its own lock, so it is downloaded once, even when several requests or processes ask for it at the same time.
+- **Eviction while opening.** Deleting a copy that a request has open is safe on POSIX. If a copy is evicted between the lookup and the moment Tiled opens it, it is downloaded again once.
+- **Metrics on `/metrics`** (served by crucible-tiled, because Tiled's `/api/v1/metrics` requires a scope this deployment never grants): `crucible_tiled_cache_hits`, `_misses`, `_evictions`, `_evicted_bytes`, `_bytes`, and `_download_seconds`. A falling hit rate means the disk is too small.
+
+## What the spike showed
+
+`scripts/measure.py`: a 100 MB HDF5 file with chunks of (10, 10, 2500) float32 and 50 small settings groups. Everything ran locally, so there is no S3 latency.
+
+| Operation | Crucible calls | Downloads | Time |
+|---|---|---|---|
+| First access (copies the file) | 3 | 1 | 284 ms, plus the S3 transfer |
+| File metadata after that | 2 | 0 | 91 ms |
+| One spectrum `[50, 50, :]` | 2 | 0 | 21 ms |
+| One image plane `[:, :, 1000]` (against the chunking) | 2 | 0 | 77 ms |
+| Full 100 MB array | 2 | 0 | 428 ms |
+| Walk 50 settings groups | 2 | 0 | 17 ms |
+
+- **Permissions hold.** Tests confirm that:
+  - A user can't list, open or read another user's dataset, including by a direct `/array/full/...` URL.
+  - A user can't reach a dataset through a search it doesn't match.
+  - A user who loses access is refused at once, even though the copy is still on disk.
+  - A second user who is allowed to read the file is served from the copy, after Crucible checks their access with their own credential.
+- **Compared with the earlier version that read through signed URLs with HTTP Range requests:**
+  - Walking the 50 groups went from 204 Crucible calls to 2. Tiled's HDF5 adapter returns a group's children in a single response.
+  - Reading against the chunking no longer pulls the whole file over the network.
+  - About 400 lines of custom HDF5 and range-reading code are gone.
+- **After the first access, each request still makes 2 Crucible calls,** `GET /datasets/{mfid}` and `GET /datasets/{mfid}/files`. These are the permission check, so they stay unless you accept a few seconds' delay before lost access applies.
+- **Tiled quirks found:**
+  - Tiled treats a root tree that has a `.context` attribute as its own SQL catalog.
+  - `allow_anonymous_access` must be passed through `Authentication`, not `server_settings`.
+  - The Tiled client can't read back API keys that contain `-`, which Crucible keys can. The key is still sent and works.
+- **Crucible changes that would help:**
+  - A file count or file list in `GET /datasets` list responses. A page of N datasets currently costs N×2 extra calls.
+  - A single call that returns a dataset with its files.
+
+## Known limitations
+
+- **Listing a dataset's contents with full details downloads every file in it.** Tiled needs each file's structure to describe it, and the Tiled web UI and `ds.items()` ask for those details. Asking only for the names (`list(ds)`) does not download anything. Fixes:
+  - Pre-fetch recent datasets with a worker on `crucible.postprocessing`, filling only space below the low-water mark.
+  - Or describe files that aren't copied yet with a placeholder.
+- **The first request for a large file waits for the whole download.**
+- **Usage is computed by scanning the cache** when a download needs space. That's fine up to about 10^5 files; a larger cache should keep an index in SQLite.
+- **Formats that span several files** (zarr stores, TIFF sequences) aren't served yet. Their files do land at the right relative paths, so serving them is a matter of mapping them to Tiled's sequence and zarr adapters.
+- **Several Tiled VMs** would each keep their own cache.
+- **Not done:** cursor paging, search inside `scientific_metadata`, MRC/SER/DM4 adapters, and writes.
+- **Tested against crucible-selfhost** (Crucible API 4.3.0, SeaweedFS behind Caddy), not against the Molecular Foundry deployment or AWS S3.

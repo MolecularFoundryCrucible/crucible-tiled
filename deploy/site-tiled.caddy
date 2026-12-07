@@ -1,0 +1,15 @@
+# crucible-tiled at /tiled/ (deploy/README.md). Copy into crucible-selfhost's compose/local/;
+# the bundle's Caddyfile imports local/site-*.caddy into its site.
+
+redir /tiled /tiled/ permanent
+
+handle_path /tiled/* {
+	# Read-only service: requests are small. Tiled's write routes are not supported.
+	request_body {
+		max_size 1MiB
+	}
+	# Like the API's, the metrics stay on the internal network.
+	respond /metrics 404
+	respond /api/v1/metrics 404
+	reverse_proxy {env.CRUCIBLE_TILED_UPSTREAM}
+}

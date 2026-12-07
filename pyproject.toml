@@ -1,0 +1,32 @@
+[project]
+name = "crucible-tiled"
+version = "0.0.1"
+description = "Spike: serve Crucible datasets through Tiled, with permissions enforced by Crucible's own API and files copied to a local cache"
+requires-python = ">=3.11"
+dependencies = [
+    "tiled[server,array]==0.2.23",
+    "httpx",
+    "h5py",
+    "numpy",
+    "tifffile",
+    "prometheus-client",
+    "uvicorn",
+]
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio", "tiled[client]==0.2.23", "fastapi"]
+
+# Tiled is pinned to a release so the image builds from uv.lock alone. To develop against a
+# local Tiled checkout instead: uv add --editable ../tiled
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["crucible_tiled"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
