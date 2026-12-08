@@ -214,10 +214,10 @@ class DatasetsContainer(ContainerAdapter):
     def search(self, query):
         if isinstance(query, FullText):
             if self.filters or self.text:
-                raise QueryValueError("In this spike, a full-text query cannot be combined with other queries.")
+                raise QueryValueError("A full-text query cannot be combined with other queries yet.")
             return DatasetsContainer(self._ctx, self.credential, text=query.text)
         if self.text:
-            raise QueryValueError("In this spike, a full-text query cannot be combined with other queries.")
+            raise QueryValueError("A full-text query cannot be combined with other queries yet.")
         if isinstance(query, (Eq, In)):
             key = query.key.removeprefix("crucible.")
             if key not in FILTER_FIELDS:
@@ -226,7 +226,7 @@ class DatasetsContainer(ContainerAdapter):
                 raise QueryValueError(f"Only one filter on {key!r} is supported.")
             if isinstance(query, In):
                 if len(query.value) != 1:
-                    raise QueryValueError("In this spike, In() takes exactly one value.")
+                    raise QueryValueError("In() takes exactly one value for now.")
                 value = query.value[0]
             else:
                 value = query.value

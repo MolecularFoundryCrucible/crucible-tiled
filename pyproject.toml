@@ -1,7 +1,7 @@
 [project]
 name = "crucible-tiled"
 version = "0.0.1"
-description = "Spike: serve Crucible datasets through Tiled, with permissions enforced by Crucible's own API and files copied to a local cache"
+description = "Serve Crucible datasets through Tiled, with each caller's own Crucible credential deciding what they can read"
 requires-python = ">=3.11"
 dependencies = [
     "tiled[server,array]==0.2.23",
