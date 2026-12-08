@@ -72,6 +72,14 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 | `CRUCIBLE_TILED_VERIFY_SHA256` | `warn` (default) or `strict`; see Integrity below |
 | `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | Optional `host:port=host:port`. Downloads signed URLs for the first address by connecting to the second, keeping the `Host` header (see deploy/README.md) |
 
+## Images and releases
+
+`.github/workflows/release-image.yml` runs the tests, then publishes `ghcr.io/molecularfoundrycrucible/crucible-tiled` for linux/amd64 and linux/arm64:
+- **A push to `main`** publishes `:main` and `:sha-<commit>`. The Molecular Foundry's staging follows `:main`.
+- **A tag `vX.Y.Z`** publishes `:X.Y.Z` and `:X.Y`. The tag must match `version` in `pyproject.toml`. The tag opens a pull request in mf-crucible-deploy that pins the release for production.
+
+The images are labelled with their version and commit (`org.opencontainers.image.version`, `.revision`) and with the Tiled release they bundle (`gov.lbl.crucible.tiled.version`). `ci.yml` runs the tests and builds the image for pull requests.
+
 ## How it works
 
 - **`credentials.py`** is an ASGI middleware in front of Tiled. It takes the Crucible credential from `Authorization: Bearer …`, from `Authorization: Apikey …` (which is how the Tiled client sends `api_key=`), or from `?api_key=`. It holds the credential in a context variable for the request and removes it before Tiled sees the request. It also marks every response `Cache-Control: private, no-store` and `Vary: Authorization`.
