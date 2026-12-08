@@ -19,10 +19,7 @@ ds["scan.h5"]["measurement/hyperspec/spec_map"][50, 50, :]
 ds["image.tif"].read()
 ```
 
-**Tiled's web interface** is at `/tiled/ui/browse/`. It has no sign-in yet, and it ignores `?api_key=` in the page address, so with no credential it silently shows the signed-out view. Until a Hub sign-in exists, store a Crucible API key for it in the browser console, then reload:
-```js
-localStorage.setItem("tiled_access_token", "crucible_...")
-```
+**Tiled's web interface** is at `/tiled/ui/browse/`. Sign in first at **`/tiled/login`**: paste a Crucible API key, and the page checks it with Crucible, stores it in the browser where the web interface reads it, and opens the browser view. "Sign out" there removes it. The web interface ignores `?api_key=` in the page address, so without signing in it silently shows the signed-out view. The key is kept in the browser's storage for the site, which every page on that site can read; a sign-in handed over by Crucible Hub would replace this (`login_page.py`).
 
 ## Run locally
 
@@ -74,6 +71,7 @@ The container's own settings (`WEB_CONCURRENCY`, `UVICORN_ROOT_PATH`, `UVICORN_F
   - `FullText`, which matches dataset names (`GET /datasets/search`) and words anywhere in a dataset's scientific metadata (`GET /resources/metadata/search`). Name matches are listed first, and a dataset matching both is listed once. Several words must all match. Numbers aren't matched, and each search returns at most 50 datasets. Text under 3 characters returns a 400.
 
   Any other query returns a 400.
+- **`login_page.py`** serves `/login`, the sign-in page for Tiled's web interface.
 - **`local_cache.py`** is the cache. Its module docstring gives the full design.
 
 ### The cache
@@ -145,7 +143,7 @@ HDF5 files larger than `CRUCIBLE_TILED_COPY_MAX` are not copied first. `remote_h
 - **Several servers** (pods or VMs) would each keep their own cache. The Molecular Foundry runs one replica per cache volume.
 - **Not done:** cursor paging, `Eq` filters on `scientific_metadata` keys, MRC/SER/DM4 adapters, and writes.
 - **Memory for range reads.** Each worker process keeps up to 32 range-read files open, with up to 64 MiB of blocks each: up to 2 GiB per worker, so 8 GiB with the 4 workers on the Molecular Foundry's GKE pod, its whole memory limit. Neither number can be set from the environment yet (`remote_hdf5.py`).
-- **The web interface has no sign-in** (see the top of this README).
+- **The web interface signs in with a pasted API key** at `/tiled/login`, not with the Hub's ORCID sign-in (see the top of this README).
 - **Tested** against crucible-selfhost (Crucible API 4.3.0, SeaweedFS behind Caddy) and on the Molecular Foundry's staging (GKE, Google Cloud Storage signed URLs). Range reads of large HDF5 files have not yet run against Google Cloud Storage. Not tested against AWS S3.
 
 ## Run against a test Crucible instance (crucible-selfhost)

@@ -42,6 +42,7 @@ from tiled.config import Authentication
 from tiled.server.app import build_app
 
 from .credentials import CrucibleCredentialsMiddleware
+from .login_page import LoginPage
 from .tree import CrucibleTree
 
 
@@ -68,7 +69,8 @@ def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None,
     # allow_anonymous_access lets requests through Tiled's single-user check, after
     # the middleware has taken the caller's credential off them.
     tiled_app = build_app(tree, authentication=Authentication(allow_anonymous_access=True))
-    app = MetricsEndpoint(CrucibleCredentialsMiddleware(tiled_app))
+    # /login: a sign-in page for Tiled's web interface (login_page.py).
+    app = LoginPage(MetricsEndpoint(CrucibleCredentialsMiddleware(tiled_app)))
     app.tiled_app = tiled_app
     app.tree = tree
     return app
