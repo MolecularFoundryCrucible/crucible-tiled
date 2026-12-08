@@ -23,9 +23,10 @@ created with.
 from __future__ import annotations
 
 import asyncio
+import logging
 import mimetypes
 import posixpath
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import anyio
 import httpx
@@ -41,6 +42,8 @@ from tiled.utils import ensure_uri
 from .credentials import current_credential
 from .crucible import CrucibleClient, CrucibleNotFound
 from .local_cache import CacheFull, FileTooLarge, LocalFileCache, safe_relative_path
+
+logger = logging.getLogger(__name__)
 
 # Extensions Tiled does not map itself, added to its DEFAULT_MIMETYPES_BY_FILE_EXT.
 EXTRA_MIMETYPES_BY_FILE_EXT = {
@@ -73,6 +76,12 @@ DATASET_FIELDS = (
 class Context:
     client: CrucibleClient
     cache: LocalFileCache
+    # A request waits this long for a copy to finish, then gets 503 while the copy
+    # continues. Keep it under the front door's upstream timeout (nginx: 60 s by default).
+    download_wait: float = 45.0
+    # Downloads run in their own threads so a few large ones cannot take every thread
+    # that Tiled uses to read files.
+    download_limiter: anyio.CapacityLimiter = field(default_factory=lambda: anyio.CapacityLimiter(8))
 
 
 async def _crucible(coro):
@@ -83,6 +92,15 @@ async def _crucible(coro):
         raise NoEntry(err.args) from None
     except PermissionError:
         raise HTTPException(status_code=401, detail="Crucible rejected the credential. Send a valid Crucible API key or access token.") from None
+    except httpx.HTTPStatusError as err:
+        # e.g. 409 storage_location_invalid, 503 store_unavailable: pass Crucible's reason on.
+        status = err.response.status_code
+        detail = f"Crucible answered {status} for {err.request.url.path}: {err.response.text[:500]}"
+        if status == 503:
+            raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "30"}) from None
+        raise HTTPException(status_code=502, detail=detail) from None
+    except httpx.TransportError as err:
+        raise HTTPException(status_code=502, detail=f"Could not reach Crucible: {err}") from None
 
 
 class _StaticContainer(ContainerAdapter):
@@ -146,11 +164,13 @@ class CrucibleTree(_StaticContainer):
     """The root. Mount it in Tiled config as ``tree: crucible_tiled.tree:CrucibleTree``."""
 
     def __init__(self, crucible_url: str, cache_dir: str, *, max_bytes="80%", low_water_bytes=None,
-                 min_free_bytes="1G", storage_connect_to=None, transport=None):
+                 min_free_bytes="1G", storage_connect_to=None, verify_sha256="warn", download_wait=45.0,
+                 transport=None):
         self._ctx = Context(
             client=CrucibleClient(crucible_url, transport=transport),
             cache=LocalFileCache(cache_dir, max_bytes=max_bytes, low_water_bytes=low_water_bytes, min_free_bytes=min_free_bytes,
-                                 connect_to=storage_connect_to),
+                                 connect_to=storage_connect_to, verify_sha256=verify_sha256),
+            download_wait=float(download_wait),
         )
         super().__init__(["datasets"], metadata={"crucible_url": crucible_url})
 
@@ -359,7 +379,7 @@ async def open_file(context: Context, credential, dataset_mfid: str, ref: FileRe
             if not url:
                 raise NoEntry([record["filename"]])
             try:
-                path = await anyio.to_thread.run_sync(cache.fetch, dataset_mfid, record, url)
+                path = await _fetch_within_wait(context, dataset_mfid, record, url)
             except FileTooLarge as err:
                 raise HTTPException(status_code=507, detail=str(err)) from None
             except CacheFull as err:
@@ -372,6 +392,29 @@ async def open_file(context: Context, credential, dataset_mfid: str, ref: FileRe
             if attempt:  # evicted twice in a row: the cache is badly undersized
                 raise HTTPException(status_code=503, detail="File was evicted while opening; try again.", headers={"Retry-After": "5"}) from None
             # Evicted between lookup and open: download it again.
+
+
+async def _fetch_within_wait(context: Context, dataset_mfid: str, record: dict, url: str):
+    """Copy the file, waiting at most context.download_wait; then 503 while it continues.
+
+    The download thread is abandoned, not stopped, when the wait ends: it finishes the
+    copy, so the client's retry (the Tiled client retries 5xx) finds it in the cache.
+    """
+    with anyio.move_on_after(context.download_wait):
+        return await anyio.to_thread.run_sync(_fetch_logged, context.cache, dataset_mfid, record, url,
+                                              abandon_on_cancel=True, limiter=context.download_limiter)
+    size_mb = record["size"] / 1e6
+    raise HTTPException(status_code=503, headers={"Retry-After": "15"},
+                        detail=f"{record['filename']} ({size_mb:.0f} MB) is still being copied from storage; try again shortly.")
+
+
+def _fetch_logged(cache: LocalFileCache, dataset_mfid: str, record: dict, url: str):
+    try:
+        return cache.fetch(dataset_mfid, record, url)
+    except Exception:
+        # A download whose request stopped waiting has nobody to report to but the log.
+        logger.exception("copying %s/%s failed", dataset_mfid, record["filename"])
+        raise
 
 
 def _open_adapter(cache: LocalFileCache, dataset_mfid: str, ref: FileRef, path):

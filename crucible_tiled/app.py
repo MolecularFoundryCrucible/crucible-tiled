@@ -17,6 +17,11 @@ Settings (environment variables). Sizes take bytes, "500G" or "80%" (of the cach
                                     optional host:port=host:port[,...]: download signed URLs for the
                                     first address by connecting to the second, keeping the Host
                                     header (plain HTTP only; see local_cache.parse_connect_to)
+    CRUCIBLE_TILED_VERIFY_SHA256    "warn" (default): log and count content that does not match the
+                                    sha256 in Crucible's record, which is the uploader's unverified
+                                    claim, and serve it; "strict": refuse it
+    CRUCIBLE_TILED_DOWNLOAD_WAIT    seconds a request waits for a copy before 503 + Retry-After while
+                                    the copy continues (default 45; keep under the proxy's timeout)
 
 uvicorn's own options can also be set as UVICORN_* variables (UVICORN_ROOT_PATH=/tiled when served
 under a path prefix), and WEB_CONCURRENCY sets the number of worker processes.
@@ -34,7 +39,7 @@ from .tree import CrucibleTree
 
 
 def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None, max_bytes=None, low_water_bytes=None,
-               min_free_bytes=None, storage_connect_to=None, transport=None):
+               min_free_bytes=None, storage_connect_to=None, verify_sha256=None, download_wait=None, transport=None):
     env = os.environ.get
     tree = CrucibleTree(
         crucible_url or os.environ["CRUCIBLE_URL"],
@@ -43,6 +48,8 @@ def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None,
         low_water_bytes=low_water_bytes or env("CRUCIBLE_TILED_CACHE_LOW_WATER"),
         min_free_bytes=min_free_bytes if min_free_bytes is not None else env("CRUCIBLE_TILED_CACHE_MIN_FREE", "1G"),
         storage_connect_to=storage_connect_to if storage_connect_to is not None else env("CRUCIBLE_TILED_STORAGE_CONNECT_TO"),
+        verify_sha256=verify_sha256 or env("CRUCIBLE_TILED_VERIFY_SHA256", "warn"),
+        download_wait=download_wait if download_wait is not None else env("CRUCIBLE_TILED_DOWNLOAD_WAIT", "45"),
         transport=transport,
     )
     # No Tiled authentication and no Tiled access policy: Crucible decides access.

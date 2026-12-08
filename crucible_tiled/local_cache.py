@@ -3,16 +3,26 @@
 Layout under the cache root::
 
     datasets/{dataset mfid}/{relative filename}   the copies; Tiled's adapters open these
-    meta/{dataset mfid}/{file mfid}.json          sha256, size and path of each copy
+    meta/{dataset mfid}/{file mfid}.json          version, sha256, size and path of each copy
     partial/{id}.part                             downloads in progress
     reservations/{id}.json                        space claimed by downloads in progress
     locks/                                        lock files (cross-process coordination)
 
 Files keep their relative paths inside their dataset, so formats that span several
 files (HDF5 external links, TIFF stacks) find their neighbouring files. A copy is
-current when its meta file records the sha256 and size in Crucible's file record. A
-file replaced in Crucible has a new sha256, so it is downloaded again and renamed
+current when its meta file records the version (the file record's ``etag``, which
+changes whenever the stored object changes) and the size in Crucible's file record.
+A file replaced in Crucible gets a new etag, so it is downloaded again and renamed
 over the old copy. Requests already reading the old copy keep their open handle.
+
+Integrity
+---------
+Downloads are taken byte for byte (``Accept-Encoding: identity``), and a body that
+is shorter or longer than the recorded size is refused. Crucible's ``sha256_hash``
+is the uploading client's claim, which the API does not check, so a mismatch is by
+default logged and counted (``crucible_tiled_cache_sha256_mismatches``) but the copy
+is kept: refusing it would make the file unreadable through Tiled. ``verify_sha256=
+"strict"`` refuses such copies instead.
 
 Eviction
 --------
@@ -84,6 +94,11 @@ def safe_relative_path(filename: str) -> PurePosixPath:
     return PurePosixPath(*parts)
 
 
+def file_version(record: dict) -> str:
+    """What changes whenever a file's stored content changes: its etag, else its sha256."""
+    return record.get("etag") or f"sha256:{record['sha256_hash']}"
+
+
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9._:@+-]+$")
 
 
@@ -138,6 +153,7 @@ class CacheStats:
     downloaded_bytes: int = 0
     evictions: int = 0
     evicted_bytes: int = 0
+    sha256_mismatches: int = 0
 
 
 class _Metrics:
@@ -149,6 +165,8 @@ class _Metrics:
         self.misses = Counter("crucible_tiled_cache_misses", "Requests that had to download the file")
         self.evictions = Counter("crucible_tiled_cache_evictions", "Copies evicted")
         self.evicted_bytes = Counter("crucible_tiled_cache_evicted_bytes", "Bytes evicted")
+        self.sha256_mismatches = Counter("crucible_tiled_cache_sha256_mismatches",
+                                         "Downloads whose content did not match the sha256 in Crucible's record")
         self.bytes_used = Gauge("crucible_tiled_cache_bytes", "Bytes used by copies and reservations", multiprocess_mode="max")
         self.download_seconds = Histogram("crucible_tiled_cache_download_seconds", "Time to download one file",
                                           buckets=(0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 900))
@@ -167,7 +185,7 @@ def _metrics() -> _Metrics:
 class LocalFileCache:
     def __init__(self, root: str | Path, *, max_bytes: str | int | None = "80%", low_water_bytes: str | int | None = None,
                  min_free_bytes: str | int | None = "1G", touch_interval: float = 60.0,
-                 connect_to: str | dict | None = None,
+                 connect_to: str | dict | None = None, verify_sha256: str = "warn",
                  client: httpx.Client | None = None, clock: Callable[[], float] = time.time):
         self.root = Path(root).resolve()
         for sub in ("datasets", "meta", "partial", "reservations", "locks"):
@@ -180,6 +198,9 @@ class LocalFileCache:
         self.min_free_bytes = parse_size(min_free_bytes, total) or 0
         self.touch_interval = touch_interval
         self.connect_to = connect_to if isinstance(connect_to, dict) else parse_connect_to(connect_to)
+        if verify_sha256 not in ("warn", "strict"):
+            raise ValueError("verify_sha256 must be 'warn' or 'strict'")
+        self.verify_sha256 = verify_sha256
         self.clock = clock
         self.stats = CacheStats()
         self._client = client or _http
@@ -201,7 +222,7 @@ class LocalFileCache:
         """The current local copy of this file, or None. Marks it as used."""
         path = self.path_for(dataset_mfid, record["filename"])
         meta = self._read_meta(dataset_mfid, record["mfid"])
-        if meta is None or meta.get("sha256") != record["sha256_hash"] or meta.get("path") != record["filename"]:
+        if meta is None or meta.get("version") != file_version(record) or meta.get("path") != record["filename"]:
             return None
         try:
             st = path.stat()
@@ -243,6 +264,7 @@ class LocalFileCache:
                 digest = hashlib.sha256()
                 received = 0
                 connect_url, headers = self._route(url)
+                headers["Accept-Encoding"] = "identity"  # the stored bytes, never a transcoded form
                 with open(partial, "wb") as out, self._client.stream("GET", connect_url, headers=headers) as response:
                     response.raise_for_status()
                     for chunk in response.iter_bytes(1 << 20):
@@ -251,8 +273,17 @@ class LocalFileCache:
                             raise OSError(f"{record['filename']}: more data than the {size} bytes Crucible recorded")
                         digest.update(chunk)
                         out.write(chunk)
-                if received != size or digest.hexdigest() != record["sha256_hash"]:
-                    raise OSError(f"{record['filename']}: downloaded content does not match Crucible's size and sha256")
+                if received != size:
+                    raise OSError(f"{record['filename']}: received {received} bytes, Crucible recorded {size}")
+                actual = digest.hexdigest()
+                if actual != record["sha256_hash"]:
+                    if self.verify_sha256 == "strict":
+                        raise OSError(f"{record['filename']}: downloaded content does not match Crucible's sha256")
+                    self.stats.sha256_mismatches += 1
+                    if self._metrics.enabled:
+                        self._metrics.sha256_mismatches.inc()
+                    logger.warning("sha256 mismatch for %s/%s (file %s): record says %s, content is %s; keeping the copy",
+                                   dataset_mfid, record["filename"], record["mfid"], record["sha256_hash"], actual)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(partial, target)  # readers of an older copy keep their handle
                 now = self.clock()
@@ -285,7 +316,8 @@ class LocalFileCache:
         meta_path = self._meta_path(dataset_mfid, record["mfid"])
         meta_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = meta_path.with_suffix(f".{secrets.token_hex(4)}.tmp")
-        tmp.write_text(json.dumps({"path": record["filename"], "sha256": record["sha256_hash"], "size": record["size"],
+        tmp.write_text(json.dumps({"path": record["filename"], "version": file_version(record),
+                                   "sha256": record["sha256_hash"], "size": record["size"],
                                    "file_mfid": record["mfid"], "dataset_mfid": dataset_mfid}))
         os.replace(tmp, meta_path)
 

@@ -29,6 +29,8 @@ The image installs the locked dependencies, including Tiled 0.2.23 from PyPI, an
 | `CRUCIBLE_TILED_CACHE_LOW_WATER` | ⅞ of the budget | Evict down to this when the budget is reached |
 | `CRUCIBLE_TILED_CACHE_MIN_FREE` | `1G` | Free space the volume must keep |
 | `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | (none) | `host:port=host:port`: download signed URLs for the first address by connecting to the second, keeping the original `Host` header. Plain HTTP only |
+| `CRUCIBLE_TILED_DOWNLOAD_WAIT` | `45` | Seconds a request waits for a file to be copied. After that it gets `503` with `Retry-After` while the copy continues, and the Tiled client retries. Keep it under the proxy's upstream timeout |
+| `CRUCIBLE_TILED_VERIFY_SHA256` | `warn` | Crucible's `sha256_hash` is the uploader's claim, which the API never checks. `warn` logs and counts a mismatch (`crucible_tiled_cache_sha256_mismatches`) and serves the file anyway; `strict` refuses it. A size mismatch is always refused |
 | `WEB_CONCURRENCY` | `2` | Worker processes. They share the cache safely |
 | `UVICORN_ROOT_PATH` | (none) | The path prefix the proxy serves it under, e.g. `/tiled` |
 | `UVICORN_FORWARDED_ALLOW_IPS` | `127.0.0.1` | Proxies whose `X-Forwarded-*` headers are trusted |
@@ -67,6 +69,17 @@ How the overlay is set up:
 - **Routing:** the proxy returns 404 for `/tiled/metrics` and `/tiled/api/v1/metrics`. Request bodies are limited to 1 MiB, because the service is read-only.
 
 To remove it, take the file out of `COMPOSE_FILE`, delete `local/site-tiled.caddy`, then run `docker compose up -d --wait --remove-orphans` and `docker volume rm <project>_tiled-cache`.
+
+## Behind a production front door
+
+These points come from checking the plan against the Molecular Foundry's GKE deployment:
+- **Network access to the API.** crucible-tiled calls the API directly. If network policies admit only the front-door proxy to the API pods, add a rule for the crucible-tiled pods. Calling the public URL instead works, but sends every call through the CDN and the proxy.
+- **Signed URLs.** Google Cloud Storage and S3 signed URLs are public HTTPS addresses, so no `CRUCIBLE_TILED_STORAGE_CONNECT_TO` is needed; the pod only needs outbound HTTPS. The service holds no storage credentials.
+- **Timeouts.** A request for a file that isn't cached yet waits up to `CRUCIBLE_TILED_DOWNLOAD_WAIT` seconds. Keep that under the proxy's upstream read timeout (nginx defaults to 60 s) and the CDN's limit (Cloudflare cuts proxied requests at about 100 s). Larger files then return 503 while they copy, and are cached for the retry. Users can let the Tiled client wait longer with `TILED_RETRY_TIMEOUT=600`.
+- **Logs.** A credential sent as `?api_key=` is part of the URL. A proxy access log that records `$request` or `$request_uri` would store it, so log the path only (`$uri`) for `/tiled/`. Clients should prefer the `Authorization` header, which is what `from_uri(..., api_key=...)` sends.
+- **Cache volume.** Give the pod a persistent volume for `/cache` and run one replica per volume. Replicas with separate volumes each download their own copies.
+- **Image architecture.** Build for the nodes' architecture, e.g. `docker buildx build --platform linux/amd64`.
+- **Forwarded headers.** Set `UVICORN_FORWARDED_ALLOW_IPS` to the proxy's address, and `UVICORN_ROOT_PATH` to the path prefix the proxy serves it under.
 
 ## Testing a deployment
 

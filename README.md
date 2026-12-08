@@ -62,6 +62,8 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 | `CRUCIBLE_TILED_CACHE_MAX` | Cache budget. Default `80%` |
 | `CRUCIBLE_TILED_CACHE_LOW_WATER` | When the budget is reached, evict down to this. Default ⅞ of the budget (70% of the volume) |
 | `CRUCIBLE_TILED_CACHE_MIN_FREE` | Free space the volume must keep, whatever else uses it. Default `1G` |
+| `CRUCIBLE_TILED_DOWNLOAD_WAIT` | Seconds a request waits for a copy before 503 + `Retry-After`. Default 45 |
+| `CRUCIBLE_TILED_VERIFY_SHA256` | `warn` (default) or `strict`; see Integrity below |
 | `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | Optional `host:port=host:port`. Downloads signed URLs for the first address by connecting to the second, keeping the `Host` header (see deploy/README.md) |
 
 ## How it works
@@ -88,7 +90,9 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 {cache}/partial/  {cache}/reservations/  {cache}/locks/
 ```
 
-- **When a copy is used.** It is current when its sha256 and size match Crucible's file record. Otherwise the file is downloaded from a signed URL, checked against the sha256, and renamed into place. Requests already reading an old copy keep their open handle.
+- **When a copy is used.** It is current when its version (the file record's `etag`, which changes on every replacement) and size match Crucible's file record. Otherwise the file is downloaded byte for byte from a signed URL and renamed into place. Requests already reading an old copy keep their open handle.
+- **Integrity.** A download whose size differs from the record is refused. Crucible's `sha256_hash` is the uploader's claim, which the API never checks, so by default a mismatch is logged and counted but the file is still served (`CRUCIBLE_TILED_VERIFY_SHA256=strict` refuses it).
+- **Slow first copies.** A request waits up to `CRUCIBLE_TILED_DOWNLOAD_WAIT` seconds (default 45, under nginx's 60 s). After that it gets a 503 with `Retry-After` while the copy continues, so the Tiled client's retry finds the file cached.
 - **Budget and eviction.** Before downloading, the file's size (known from Crucible's record) is reserved. If copies plus reservations would exceed the budget, or the volume would drop below its minimum free space, the least recently used copies are evicted until usage plus the new file fits under the low-water mark. Reservations are never evicted. Those left by processes that are no longer running are cleared. A file larger than the whole budget gets a **507**. If the space can't be freed because other downloads hold it, the response is a **503** with `Retry-After`.
 - **Last use** is the copy's mtime, which the cache sets itself at most once a minute per file. It survives restarts and doesn't depend on the volume's atime setting.
 - **Several processes on one VM.** Reserving and evicting run under a `flock` on the cache directory. Each file downloads under its own lock, so it is downloaded once, even when several requests or processes ask for it at the same time.
@@ -131,7 +135,7 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 - **Listing a dataset's contents with full details downloads every file in it.** Tiled needs each file's structure to describe it, and the Tiled web UI and `ds.items()` ask for those details. Asking only for the names (`list(ds)`) does not download anything. Fixes:
   - Pre-fetch recent datasets with a worker on `crucible.postprocessing`, filling only space below the low-water mark.
   - Or describe files that aren't copied yet with a placeholder.
-- **The first request for a large file waits for the whole download.**
+- **The first request for a large file** waits up to `CRUCIBLE_TILED_DOWNLOAD_WAIT` seconds, then gets a 503 while the copy continues.
 - **Usage is computed by scanning the cache** when a download needs space. That's fine up to about 10^5 files; a larger cache should keep an index in SQLite.
 - **Formats that span several files** (zarr stores, TIFF sequences) aren't served yet. Their files do land at the right relative paths, so serving them is a matter of mapping them to Tiled's sequence and zarr adapters.
 - **Several Tiled VMs** would each keep their own cache.

@@ -79,8 +79,19 @@ def test_fetch_then_lookup(tmp_path, storage, clock):
     assert not list((cache.root / "reservations").iterdir()) and not list((cache.root / "partial").iterdir())
 
 
-def test_content_not_matching_crucible_is_rejected(tmp_path, storage, clock):
+def test_sha256_mismatch_is_kept_and_counted_by_default(tmp_path, storage, clock):
+    # Crucible's sha256 is the uploader's unverified claim; refusing would hide the file.
     cache = make_cache(tmp_path, storage, clock, max_bytes=1000)
+    record = storage.add("f1", "a.h5", b"x" * 100)
+    storage.blobs["f1"] = b"y" * 100
+    path = fetch(cache, record)
+    assert path.read_bytes() == b"y" * 100
+    assert cache.stats.sha256_mismatches == 1
+    assert cache.lookup("ds", record) == path
+
+
+def test_sha256_mismatch_is_refused_when_strict(tmp_path, storage, clock):
+    cache = make_cache(tmp_path, storage, clock, max_bytes=1000, verify_sha256="strict")
     record = storage.add("f1", "a.h5", b"x" * 100)
     storage.blobs["f1"] = b"y" * 100
     with pytest.raises(OSError, match="does not match"):
@@ -88,6 +99,38 @@ def test_content_not_matching_crucible_is_rejected(tmp_path, storage, clock):
     assert cache.lookup("ds", record) is None
     assert cache.usage() == 0
     assert not list((cache.root / "partial").iterdir())
+
+
+@pytest.mark.parametrize("content", [b"x" * 99, b"x" * 101])
+def test_size_mismatch_is_always_refused(tmp_path, storage, clock, content):
+    cache = make_cache(tmp_path, storage, clock, max_bytes=1000)
+    record = storage.add("f1", "a.h5", b"x" * 100)
+    storage.blobs["f1"] = content
+    with pytest.raises(OSError):
+        fetch(cache, record)
+    assert cache.usage() == 0
+
+
+def test_new_etag_means_a_new_copy_even_with_the_same_claimed_sha256(tmp_path, storage, clock):
+    cache = make_cache(tmp_path, storage, clock, max_bytes=1000)
+    record = {**storage.add("f1", "a.h5", b"x" * 100), "etag": '"v1"'}
+    fetch(cache, record)
+    storage.blobs["f1"] = b"z" * 100  # replaced, by a client that sent the old hash again
+    replaced = {**record, "etag": '"v2"'}
+    assert cache.lookup("ds", replaced) is None
+    assert fetch(cache, replaced).read_bytes() == b"z" * 100
+
+
+def test_downloads_ask_for_the_stored_bytes(tmp_path, clock):
+    seen = []
+
+    def handler(request):
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(200, content=b"x")
+
+    cache = LocalFileCache(tmp_path / "cache", client=httpx.Client(transport=httpx.MockTransport(handler)), clock=clock, min_free_bytes=0)
+    cache.fetch("ds", {"mfid": "f1", "filename": "a", "size": 1, "sha256_hash": hashlib.sha256(b"x").hexdigest()}, "http://s/f1")
+    assert seen == ["identity"]
 
 
 def test_replaced_file_is_downloaded_again(tmp_path, storage, clock):
@@ -260,3 +303,46 @@ def test_connect_to_refuses_https(tmp_path, clock):
     cache = LocalFileCache(tmp_path / "cache", clock=clock, min_free_bytes=0, connect_to="example.org:443=proxy:443")
     with pytest.raises(OSError, match="plain HTTP only"):
         cache._route("https://example.org/x")
+
+
+async def test_slow_copy_returns_503_and_keeps_copying(tmp_path, storage, clock, monkeypatch):
+    import anyio
+    from fastapi import HTTPException
+
+    cache = make_cache(tmp_path, storage, clock, max_bytes=1000)
+    record = {**storage.add("f1", "big.h5", b"x" * 100), "store_id": "s"}
+    storage.gate = threading.Event()
+
+    class FakeCrucible:
+        async def download_link(self, credential, file_mfid):
+            return f"http://storage/{file_mfid}", 3600
+
+    monkeypatch.setattr(tree_module, "_open_adapter", lambda cache_, ds, ref, path: path)
+    context = tree_module.Context(client=FakeCrucible(), cache=cache, download_wait=0.2)
+    ref = tree_module.FileRef(record, "application/x-hdf5")
+    with pytest.raises(HTTPException) as caught:
+        await tree_module.open_file(context, "key", "ds", ref)
+    assert caught.value.status_code == 503 and caught.value.headers["Retry-After"]
+    storage.gate.set()  # the copy finishes in the background
+    for _ in range(50):
+        if cache.lookup("ds", record):
+            break
+        await anyio.sleep(0.05)
+    assert await tree_module.open_file(context, "key", "ds", ref) == cache.path_for("ds", "big.h5")
+    assert storage.downloads == ["f1"]
+
+
+@pytest.mark.parametrize("status,expected", [(409, 502), (503, 503), (500, 502)])
+async def test_crucible_errors_are_passed_on(status, expected):
+    from fastapi import HTTPException
+
+    request = httpx.Request("GET", "http://crucible/files/f1/download_link")
+    response = httpx.Response(status, request=request, text='{"detail": {"code": "storage_location_invalid"}}')
+
+    async def failing():
+        raise httpx.HTTPStatusError("boom", request=request, response=response)
+
+    with pytest.raises(HTTPException) as caught:
+        await tree_module._crucible(failing())
+    assert caught.value.status_code == expected
+    assert "storage_location_invalid" in caught.value.detail
