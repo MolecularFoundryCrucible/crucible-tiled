@@ -26,6 +26,7 @@ import asyncio
 import logging
 import mimetypes
 import posixpath
+import threading
 from dataclasses import dataclass, field
 
 import anyio
@@ -41,7 +42,9 @@ from tiled.utils import ensure_uri
 
 from .credentials import current_credential
 from .crucible import CrucibleClient, CrucibleNotFound
-from .local_cache import CacheFull, FileTooLarge, LocalFileCache, safe_relative_path
+from . import remote_hdf5
+from .local_cache import CacheFull, FileTooLarge, LocalFileCache, file_version, parse_size, safe_relative_path
+from .remote_hdf5 import RemoteHDF5
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +85,14 @@ class Context:
     # Downloads run in their own threads so a few large ones cannot take every thread
     # that Tiled uses to read files.
     download_limiter: anyio.CapacityLimiter = field(default_factory=lambda: anyio.CapacityLimiter(8))
+    # The hybrid: HDF5 files larger than copy_max are read in byte ranges through their
+    # signed URL with Tiled's own HDF5 adapter (remote_hdf5.py), when range_reads is "auto"
+    # and that is possible; every other file is copied first.
+    copy_max: int | None = None  # None: copy every file
+    range_reads: str = "auto"  # "auto" or "off"
+    background_copy: bool = False  # also copy range-read files, for later requests
+    remote: RemoteHDF5 | None = None
+    background: set = field(default_factory=set)  # file mfids being copied in the background
 
 
 async def _crucible(coro):
@@ -165,12 +176,19 @@ class CrucibleTree(_StaticContainer):
 
     def __init__(self, crucible_url: str, cache_dir: str, *, max_bytes="80%", low_water_bytes=None,
                  min_free_bytes="1G", storage_connect_to=None, verify_sha256="warn", download_wait=45.0,
-                 transport=None):
+                 copy_max=None, range_reads="auto", background_copy=False, transport=None):
+        if range_reads not in ("auto", "off"):
+            raise ValueError("range_reads must be 'auto' or 'off'")
+        cache = LocalFileCache(cache_dir, max_bytes=max_bytes, low_water_bytes=low_water_bytes, min_free_bytes=min_free_bytes,
+                               connect_to=storage_connect_to, verify_sha256=verify_sha256)
         self._ctx = Context(
             client=CrucibleClient(crucible_url, transport=transport),
-            cache=LocalFileCache(cache_dir, max_bytes=max_bytes, low_water_bytes=low_water_bytes, min_free_bytes=min_free_bytes,
-                                 connect_to=storage_connect_to, verify_sha256=verify_sha256),
+            cache=cache,
             download_wait=float(download_wait),
+            copy_max=parse_size(copy_max, 0) if copy_max not in (None, "") else None,
+            range_reads=range_reads,
+            background_copy=bool(background_copy),
+            remote=RemoteHDF5(route=cache._route),
         )
         super().__init__(["datasets"], metadata={"crucible_url": crucible_url})
 
@@ -374,8 +392,14 @@ async def open_file(context: Context, credential, dataset_mfid: str, ref: FileRe
     record = ref.record
     for attempt in range(2):
         path = await anyio.to_thread.run_sync(cache.lookup, dataset_mfid, record)
+        url = None
+        if path is None and attempt == 0 and _reads_ranges(context, ref):
+            adapter, url = await _open_remote(context, credential, dataset_mfid, record)
+            if adapter is not None:
+                return adapter
         if path is None:
-            url, _ = await _crucible(context.client.download_link(credential, record["mfid"]))
+            if url is None:
+                url, _ = await _crucible(context.client.download_link(credential, record["mfid"]))
             if not url:
                 raise NoEntry([record["filename"]])
             try:
@@ -392,6 +416,53 @@ async def open_file(context: Context, credential, dataset_mfid: str, ref: FileRe
             if attempt:  # evicted twice in a row: the cache is badly undersized
                 raise HTTPException(status_code=503, detail="File was evicted while opening; try again.", headers={"Retry-After": "5"}) from None
             # Evicted between lookup and open: download it again.
+
+
+def _reads_ranges(context: Context, ref: FileRef) -> bool:
+    return (context.range_reads == "auto" and context.copy_max is not None and context.remote is not None
+            and ref.mimetype == "application/x-hdf5" and ref.record["size"] > context.copy_max
+            and remote_hdf5.available())
+
+
+async def _open_remote(context: Context, credential, dataset_mfid: str, record: dict):
+    """Tiled's HDF5 adapter over the signed URL, or (None, url) when the file must be copied.
+
+    Returns the signed URL it fetched, if any, so the copy path need not ask again.
+    """
+    version = file_version(record)
+    adapter = context.remote.cached(credential, record, version)
+    if adapter is not None:
+        return adapter, None
+    url, expires_in = await _crucible(context.client.download_link(credential, record["mfid"]))
+    if not url:
+        raise NoEntry([record["filename"]])
+    try:
+        adapter = await anyio.to_thread.run_sync(context.remote.open, credential, record, version, url, expires_in)
+    except remote_hdf5.RangeNotSupported as err:
+        logger.warning("range reads unavailable for %s/%s, copying instead: %s", dataset_mfid, record["filename"], err)
+        return None, url
+    except Exception as err:
+        raise HTTPException(status_code=502, detail=f"Could not read {record['filename']} as HDF5 from storage: {err}") from None
+    if context.background_copy:
+        _start_background_copy(context, dataset_mfid, record, url)
+    return adapter, url
+
+
+def _start_background_copy(context: Context, dataset_mfid: str, record: dict, url: str) -> None:
+    """Copy a range-read file in the background; later requests then read the local copy."""
+    if record["mfid"] in context.background:
+        return
+    context.background.add(record["mfid"])
+
+    def run():
+        try:
+            _fetch_logged(context.cache, dataset_mfid, record, url)
+        except Exception:
+            pass  # logged by _fetch_logged; the file keeps being read by range
+        finally:
+            context.background.discard(record["mfid"])
+
+    threading.Thread(target=run, name=f"copy-{record['mfid']}", daemon=True).start()
 
 
 async def _fetch_within_wait(context: Context, dataset_mfid: str, record: dict, url: str):

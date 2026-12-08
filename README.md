@@ -62,6 +62,9 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 | `CRUCIBLE_TILED_CACHE_MAX` | Cache budget. Default `80%` |
 | `CRUCIBLE_TILED_CACHE_LOW_WATER` | When the budget is reached, evict down to this. Default ⅞ of the budget (70% of the volume) |
 | `CRUCIBLE_TILED_CACHE_MIN_FREE` | Free space the volume must keep, whatever else uses it. Default `1G` |
+| `CRUCIBLE_TILED_COPY_MAX` | HDF5 files larger than this (default `2G`) are read in byte ranges through their signed URL instead of being copied; see "Large HDF5 files" below |
+| `CRUCIBLE_TILED_RANGE_READS` | `auto` (default) or `off` (copy every file) |
+| `CRUCIBLE_TILED_BACKGROUND_COPY` | `true`: also copy range-read files in the background. Default `false` |
 | `CRUCIBLE_TILED_DOWNLOAD_WAIT` | Seconds a request waits for a copy before 503 + `Retry-After`. Default 45 |
 | `CRUCIBLE_TILED_VERIFY_SHA256` | `warn` (default) or `strict`; see Integrity below |
 | `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | Optional `host:port=host:port`. Downloads signed URLs for the first address by connecting to the second, keeping the `Host` header (see deploy/README.md) |
@@ -98,6 +101,16 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 - **Several processes on one VM.** Reserving and evicting run under a `flock` on the cache directory. Each file downloads under its own lock, so it is downloaded once, even when several requests or processes ask for it at the same time.
 - **Eviction while opening.** Deleting a copy that a request has open is safe on POSIX. If a copy is evicted between the lookup and the moment Tiled opens it, it is downloaded again once.
 - **Metrics on `/metrics`** (served by crucible-tiled, because Tiled's `/api/v1/metrics` requires a scope this deployment never grants): `crucible_tiled_cache_hits`, `_misses`, `_evictions`, `_evicted_bytes`, `_bytes`, and `_download_seconds`. A falling hit rate means the disk is too small.
+
+### Large HDF5 files
+
+HDF5 files larger than `CRUCIBLE_TILED_COPY_MAX` are not copied first. `remote_hdf5.py` opens them with **Tiled's own HDF5 adapter** on an fsspec file over the signed URL, so a slice fetches only the file's metadata and the chunks it touches, with no wait for a copy. Every other format reads the whole file anyway, so it is still copied.
+
+- **Two small patches to Tiled internals** make Tiled's HDF5 adapter accept an `http(s)://` URI: `tiled.adapters.hdf5.path_from_uri` opens it as an fsspec file, and the external-link guard is given the name h5py reports for a file object. They know nothing about Crucible, and are applied only to a Tiled version they were tested with (`TESTED_TILED_VERSIONS`, now 0.2.23). On any other version, or when the URL does not answer a ranged GET with 206, the file is copied instead.
+- **Tiled is given the signed URL.** The size comes from the probe's `Content-Range`, so fsspec never sends a HEAD request, which signed GET URLs refuse. Tiled reopens the URI for each array, so open files are kept per URI and share one block cache. The URL can appear in Tiled's error messages and logs; it is the one Crucible would give the same caller from `download_link`, valid for its remaining lifetime.
+- **Reuse.** An opened file is reused for the same credential until 2 minutes before its signed URL expires, so repeated requests reuse its parsed structure and block cache (256 KiB blocks, 64 MiB per file). Each request still checks the dataset with Crucible first, so lost access applies at once.
+- **External links.** HDF5 cannot follow an external link out of a file opened through a file object, and Tiled's guard is strict as well (`readable_directories=[]`). For copies, which are real files, the guard limited to the dataset's own directory is what refuses such links; a test shows that without it a crafted file reads a file elsewhere on the server.
+- **Speed** follows the file's layout: slices that match the chunking are quick, while reads across it, or walks through many small groups, take one round trip per block. `CRUCIBLE_TILED_BACKGROUND_COPY=true` copies such files for later requests.
 
 ## What the spike showed
 

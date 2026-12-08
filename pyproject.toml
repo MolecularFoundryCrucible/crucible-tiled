@@ -10,6 +10,8 @@ dependencies = [
     "numpy",
     "tifffile",
     "prometheus-client",
+    "fsspec",
+    "aiohttp",
     "uvicorn",
 ]
 

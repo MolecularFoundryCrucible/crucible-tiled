@@ -24,6 +24,11 @@ services:
       CRUCIBLE_TILED_CACHE_MAX: ${CRUCIBLE_TILED_CACHE_MAX:-80%}
       CRUCIBLE_TILED_CACHE_LOW_WATER: ${CRUCIBLE_TILED_CACHE_LOW_WATER:-}
       CRUCIBLE_TILED_CACHE_MIN_FREE: ${CRUCIBLE_TILED_CACHE_MIN_FREE:-1G}
+      # HDF5 files larger than this are read in byte ranges through their signed URL rather than
+      # copied first; RANGE_READS=off copies everything (deploy/README.md).
+      CRUCIBLE_TILED_COPY_MAX: ${CRUCIBLE_TILED_COPY_MAX:-2G}
+      CRUCIBLE_TILED_RANGE_READS: ${CRUCIBLE_TILED_RANGE_READS:-auto}
+      CRUCIBLE_TILED_BACKGROUND_COPY: ${CRUCIBLE_TILED_BACKGROUND_COPY:-false}
       WEB_CONCURRENCY: ${CRUCIBLE_TILED_WORKERS:-2}
       # Served under /tiled: Tiled builds its links with this prefix.
       UVICORN_ROOT_PATH: /tiled

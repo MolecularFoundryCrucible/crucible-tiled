@@ -22,6 +22,13 @@ Settings (environment variables). Sizes take bytes, "500G" or "80%" (of the cach
                                     claim, and serve it; "strict": refuse it
     CRUCIBLE_TILED_DOWNLOAD_WAIT    seconds a request waits for a copy before 503 + Retry-After while
                                     the copy continues (default 45; keep under the proxy's timeout)
+    CRUCIBLE_TILED_COPY_MAX         HDF5 files larger than this are read in byte ranges through their
+                                    signed URL instead of copied first (default 2G; empty: copy all)
+    CRUCIBLE_TILED_RANGE_READS      "auto" (default): range-read large HDF5 files when the signed URL
+                                    serves byte ranges and the installed Tiled is a tested version,
+                                    else copy them; "off": copy every file
+    CRUCIBLE_TILED_BACKGROUND_COPY  "true": also copy range-read files in the background, so later
+                                    requests read the local copy (default false)
 
 uvicorn's own options can also be set as UVICORN_* variables (UVICORN_ROOT_PATH=/tiled when served
 under a path prefix), and WEB_CONCURRENCY sets the number of worker processes.
@@ -39,7 +46,8 @@ from .tree import CrucibleTree
 
 
 def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None, max_bytes=None, low_water_bytes=None,
-               min_free_bytes=None, storage_connect_to=None, verify_sha256=None, download_wait=None, transport=None):
+               min_free_bytes=None, storage_connect_to=None, verify_sha256=None, download_wait=None,
+               copy_max=None, range_reads=None, background_copy=None, transport=None):
     env = os.environ.get
     tree = CrucibleTree(
         crucible_url or os.environ["CRUCIBLE_URL"],
@@ -50,6 +58,10 @@ def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None,
         storage_connect_to=storage_connect_to if storage_connect_to is not None else env("CRUCIBLE_TILED_STORAGE_CONNECT_TO"),
         verify_sha256=verify_sha256 or env("CRUCIBLE_TILED_VERIFY_SHA256", "warn"),
         download_wait=download_wait if download_wait is not None else env("CRUCIBLE_TILED_DOWNLOAD_WAIT", "45"),
+        copy_max=copy_max if copy_max is not None else env("CRUCIBLE_TILED_COPY_MAX", "2G"),
+        range_reads=range_reads or env("CRUCIBLE_TILED_RANGE_READS", "auto"),
+        background_copy=background_copy if background_copy is not None
+        else env("CRUCIBLE_TILED_BACKGROUND_COPY", "false").lower() in ("1", "true", "yes"),
         transport=transport,
     )
     # No Tiled authentication and no Tiled access policy: Crucible decides access.

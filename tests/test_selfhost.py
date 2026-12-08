@@ -203,3 +203,47 @@ def test_replaced_file_is_served_fresh(url, cfg, admin):
         numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.full((32, 32), 7, dtype="uint16"))
     finally:
         admin.upload(cfg["dataset_b"], "b.h5", seed_selfhost.small_h5(), replace_file_mfid=cfg["files_b"]["b.h5"])
+
+
+# --- the hybrid: large HDF5 files read in byte ranges through real signed URLs ------------
+
+@pytest.fixture(scope="module")
+def range_app(cfg, tmp_path_factory):
+    if EXTERNAL_URL:
+        pytest.skip("starts its own in-process server in range mode")
+    app = create_app(cfg["api_url"], cache_dir=str(tmp_path_factory.mktemp("range-cache")), min_free_bytes=0, copy_max=1)
+    with ThreadedServer(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")).run_in_thread() as u:
+        app.url = u
+        yield app
+
+
+def test_range_reads_through_real_signed_urls(range_app, cfg):
+    arr = from_uri(range_app.url, api_key=cfg["admin_key"])[f"datasets/{cfg['dataset_a']}/scan.h5/measurement/hyperspec_map/spec_map"]
+    expected = numpy.arange(20 * 30 * 64, dtype="float32").reshape(20, 30, 64)
+    numpy.testing.assert_array_equal(arr[2, 3, :], expected[2, 3, :])
+    numpy.testing.assert_array_equal(arr.read(), expected)
+    assert range_app.tree._ctx.remote.opens >= 1
+    assert range_app.tree._ctx.cache.usage() == 0  # read by range, never copied
+
+
+def test_range_reads_respect_revoked_access(range_app, cfg, admin):
+    path = f"array/full/datasets/{cfg['dataset_b']}/b.h5/image"
+    assert api_get(range_app.url, path, cfg["reader_key"]).status_code == 200
+    admin.call("DELETE", f"/resources/{cfg['dataset_b']}/access/users/{cfg['reader_name']}")
+    try:
+        assert api_get(range_app.url, path, cfg["reader_key"]).status_code == 404
+    finally:
+        admin.call("PUT", f"/resources/{cfg['dataset_b']}/access/users/{cfg['reader_name']}", {"permission": "viewer"})
+
+
+def test_range_reads_see_a_replaced_file(range_app, cfg, admin):
+    c = from_uri(range_app.url, api_key=cfg["admin_key"])
+    numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.ones((32, 32), dtype="uint16"))
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        f.create_dataset("image", data=numpy.full((32, 32), 9, dtype="uint16"))
+    admin.upload(cfg["dataset_b"], "b.h5", buffer.getvalue(), replace_file_mfid=cfg["files_b"]["b.h5"])
+    try:
+        numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.full((32, 32), 9, dtype="uint16"))
+    finally:
+        admin.upload(cfg["dataset_b"], "b.h5", seed_selfhost.small_h5(), replace_file_mfid=cfg["files_b"]["b.h5"])

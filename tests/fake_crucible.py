@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import secrets
+import tempfile
 
 import h5py
 import numpy
@@ -45,6 +47,19 @@ def make_tiff() -> bytes:
     return buffer.getvalue()
 
 
+# A file on the server's own disk that no Crucible user may read. linked.h5 (dataset ds-c)
+# holds an external link to it: the server must never follow that link.
+SECRET_DIR = tempfile.mkdtemp(prefix="crucible-tiled-secret-")
+SECRET_PATH = os.path.join(SECRET_DIR, "secret.h5")
+with h5py.File(SECRET_PATH, "w") as _f:
+    _f.create_dataset("data", data=numpy.full((4,), 1234567, dtype="int64"))
+
+
+def _linked(f):
+    f.create_dataset("ok", data=numpy.arange(5))
+    f["leak"] = h5py.ExternalLink(SECRET_PATH, "/data")
+
+
 BLOBS = {
     "file-scan": make_h5(_scan),
     "file-second": make_h5(_second),
@@ -53,6 +68,7 @@ BLOBS = {
     "file-table": b"x,y\n1,2\n3,4\n5,6\n",
     "file-evil": make_h5(_second),
     "file-b": make_h5(_second),
+    "file-linked": make_h5(_linked),
 }
 
 
@@ -74,6 +90,12 @@ DATASETS = {
                   _file("file-evil", "ds-a", "../ds-b/b.h5")],
         "readers": {"alice"},
     },
+    "ds-c": {
+        "record": {"unique_id": "ds-c", "public": False, "dataset_name": "Crafted links", "data_format": "Other",
+                   "measurement": "none", "scientific_metadata": {}},
+        "files": [_file("file-linked", "ds-c", "linked.h5")],
+        "readers": {"alice"},
+    },
     "ds-b": {
         "record": {"unique_id": "ds-b", "public": False, "dataset_name": "Second sample", "data_format": "Other",
                    "measurement": "imaging", "scientific_metadata": {}},
@@ -83,6 +105,8 @@ DATASETS = {
 }
 
 SIGNATURES: dict[str, str] = {}  # signature -> file mfid
+BLOB_CALLS: list[tuple[str, str | None]] = []  # (file mfid, Range header) for every storage request
+IGNORE_RANGE = False  # storage that answers every GET with the whole file
 CALLS: list[tuple[str, str | None]] = []  # (path, user) for every API call
 
 app = FastAPI()
@@ -164,7 +188,8 @@ def blob(file_mfid: str, sig: str, range: str | None = Header(None)):
     if SIGNATURES.get(sig) != file_mfid:
         raise HTTPException(403, "SignatureDoesNotMatch")
     content = BLOBS[file_mfid]
-    if range is None:
+    BLOB_CALLS.append((file_mfid, range))
+    if range is None or IGNORE_RANGE:
         return Response(content, media_type="application/octet-stream")
     start, end = range.removeprefix("bytes=").split("-")
     start, end = int(start), min(int(end), len(content) - 1)

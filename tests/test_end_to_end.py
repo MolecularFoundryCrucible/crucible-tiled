@@ -52,7 +52,7 @@ def client(tiled_url, key):
 
 
 def test_each_user_sees_only_what_crucible_allows(tiled_url):
-    assert sorted(client(tiled_url, "alice-key")["datasets"]) == ["ds-a", "ds-b"]
+    assert sorted(client(tiled_url, "alice-key")["datasets"]) == ["ds-a", "ds-b", "ds-c"]
     bob = client(tiled_url, "bob-key")
     assert list(bob["datasets"]) == ["ds-b"]
     with pytest.raises(KeyError):

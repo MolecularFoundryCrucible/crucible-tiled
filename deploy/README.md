@@ -30,6 +30,9 @@ The image installs the locked dependencies, including Tiled 0.2.23 from PyPI, an
 | `CRUCIBLE_TILED_CACHE_MIN_FREE` | `1G` | Free space the volume must keep |
 | `CRUCIBLE_TILED_STORAGE_CONNECT_TO` | (none) | `host:port=host:port`: download signed URLs for the first address by connecting to the second, keeping the original `Host` header. Plain HTTP only |
 | `CRUCIBLE_TILED_DOWNLOAD_WAIT` | `45` | Seconds a request waits for a file to be copied. After that it gets `503` with `Retry-After` while the copy continues, and the Tiled client retries. Keep it under the proxy's upstream timeout |
+| `CRUCIBLE_TILED_COPY_MAX` | `2G` | HDF5 files larger than this are read in byte ranges through their signed URL, with Tiled's own HDF5 adapter, instead of being copied first. Every other format, and HDF5 files up to this size, are copied. Empty: copy every file |
+| `CRUCIBLE_TILED_RANGE_READS` | `auto` | `auto`: range-read large HDF5 files when the signed URL serves byte ranges and the installed Tiled is a version the patches were tested with; otherwise copy them. `off`: copy every file |
+| `CRUCIBLE_TILED_BACKGROUND_COPY` | `false` | `true`: also copy range-read files in the background, so later requests read a local copy |
 | `CRUCIBLE_TILED_VERIFY_SHA256` | `warn` | Crucible's `sha256_hash` is the uploader's claim, which the API never checks. `warn` logs and counts a mismatch (`crucible_tiled_cache_sha256_mismatches`) and serves the file anyway; `strict` refuses it. A size mismatch is always refused |
 | `WEB_CONCURRENCY` | `2` | Worker processes. They share the cache safely |
 | `UVICORN_ROOT_PATH` | (none) | The path prefix the proxy serves it under, e.g. `/tiled` |
