@@ -66,7 +66,7 @@ def test_each_user_sees_only_what_crucible_allows(tiled_url):
 def test_metadata_and_structure(tiled_url):
     ds = client(tiled_url, "alice-key")["datasets"]["ds-a"]
     assert ds.metadata["crucible"]["dataset_name"] == "Hyperspectral scan"
-    assert ds.metadata["scientific_metadata"] == {"temperature_K": 295}
+    assert ds.metadata["scientific_metadata"] == {"temperature_K": 295, "sample": {"name": "graphene flake"}}
     # Files Tiled has an adapter for become nodes; every file is listed in the metadata.
     assert sorted(ds) == ["image.tif", "scan.h5", "sub", "table.csv"]
     assert {f["filename"]: f["served"] for f in ds.metadata["files"]} == {
@@ -91,10 +91,29 @@ def test_array_slicing(tiled_url):
 def test_search(tiled_url):
     datasets = client(tiled_url, "alice-key")["datasets"]
     assert list(datasets.search(Eq("crucible.data_format", "ScopeFoundryH5"))) == ["ds-a"]
-    assert list(datasets.search(FullText("second"))) == ["ds-b"]
+    assert list(datasets.search(FullText("second"))) == ["ds-b"]  # name and metadata both match: listed once
     # A dataset outside the search results cannot be reached through it.
     with pytest.raises(KeyError):
         datasets.search(Eq("data_format", "Other"))["ds-a"]
+
+
+def test_full_text_searches_scientific_metadata(tiled_url):
+    alice = client(tiled_url, "alice-key")["datasets"]
+    assert list(alice.search(FullText("graphene"))) == ["ds-a"]  # nested metadata; the sample resource is left out
+    assert list(alice.search(FullText("graphene flake"))) == ["ds-a"]
+    assert list(alice.search(FullText("hyperspectral"))) == ["ds-a", "ds-c"]  # name match first, then metadata match
+    assert alice.search(FullText("graphene"))["ds-a"].metadata["scientific_metadata"]["sample"]["name"] == "graphene flake"
+    bob = client(tiled_url, "bob-key")["datasets"]
+    assert list(bob.search(FullText("graphene"))) == []  # ds-a's metadata matches, but bob cannot read ds-a
+    with pytest.raises(KeyError):
+        bob.search(FullText("graphene"))["ds-a"]
+
+
+def test_too_short_search_text_is_a_client_error(tiled_url):
+    response = httpx.get(f"{tiled_url}/api/v1/search/datasets", params={"filter[fulltext][condition][text]": "ab"},
+                         headers={"Authorization": "Bearer alice-key"})
+    assert response.status_code == 400, response.text
+    assert "at least 3 characters" in response.text
 
 
 def test_unsupported_query_is_rejected(tiled_url):

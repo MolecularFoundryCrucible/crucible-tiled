@@ -7,6 +7,8 @@ Creates, as the given administrator:
   file, a TIFF, a CSV and a text file, uploaded the way clients upload;
 * dataset B, with one HDF5 file, shared at "viewer" with a new service account
   that has no platform role, so it sees only what is shared with it;
+* scientific metadata on both (``SCIENTIFIC_METADATA``): nested objects, lists,
+  numbers, booleans, null and non-ASCII text;
 * if the admin JSON still has its one-time ``password_link``: a password for the
   administrator, so tests can sign in as nano-crucible does and get a real
   OAuth access token.
@@ -16,6 +18,11 @@ file holds API keys: keep it out of version control and synced folders.
 
     uv run python scripts/seed_selfhost.py --api-url http://localhost:8080/api/v4 \\
         --admin-key-file admin.json --out selfhost.json
+
+To replace the scientific metadata of datasets seeded earlier with the current
+``SCIENTIFIC_METADATA``, without creating new ones:
+
+    uv run python scripts/seed_selfhost.py --update-metadata selfhost.json
 """
 
 from __future__ import annotations
@@ -44,6 +51,42 @@ for _byte in range(256):
     for _ in range(8):
         _value = (_value >> 1) ^ 0x82F63B78 if _value & 1 else _value >> 1
     _CRC32C_TABLE.append(_value)
+
+
+# Scientific metadata for the seeded datasets, as an instrument's acquisition software
+# would record it. The live tests check that Tiled reports it exactly.
+SCIENTIFIC_METADATA = {
+    "dataset_a": {
+        "objective": "100x",
+        "temperature_K": 295,
+        "sample": {
+            "name": "MoS₂ monolayer flake",
+            "substrate": "SiO₂/Si",
+            "thickness_nm": 0.65,
+            "tags": ["2D", "TMD", "exfoliated"],
+        },
+        "hardware": {
+            "laser": {"wavelength_nm": 532.0, "power_mW": 1.5, "connected": True},
+            "spectrometer": {"grating_lines_per_mm": 600, "center_wavelength_nm": 600.0, "slit_um": 50},
+            "camera": {"exposure_s": 0.25, "gain": None, "roi": [0, 0, 1340, 100]},
+        },
+        "scan": {
+            "shape": [20, 30],
+            "step_um": [0.2, 0.2],
+            "origin_um": {"x": -3.0, "y": -2.0},
+            "snake": False,
+        },
+        "operator": "Crucible test",
+        "notes": "Room-temperature PL map; 2 Å spot drift corrected.",
+    },
+    "dataset_b": {
+        "detector": "CMOS",
+        "binning": 2,
+        "pixel_size_um": 6.5,
+        "illumination": {"mode": "brightfield", "led_nm": [470, 530, 625]},
+        "calibrated": True,
+    },
+}
 
 
 def crc32c(data: bytes) -> str:
@@ -155,12 +198,26 @@ def sign_in(base: str, username: str, password: str, client_id: str = "nano-cruc
     return tokens.json()
 
 
+def update_metadata(config_path: str) -> None:
+    """Replace the scientific metadata of the datasets named in a seed's JSON file."""
+    cfg = json.loads(Path(config_path).read_text())
+    admin = Crucible(cfg["api_url"], cfg["admin_key"])
+    for key, metadata in SCIENTIFIC_METADATA.items():
+        admin.call("POST", f"/resources/{cfg[key]}/metadata?overwrite=true", metadata)
+    print(f"updated scientific metadata: dataset A {cfg['dataset_a']}, dataset B {cfg['dataset_b']}")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--api-url", required=True)
-    parser.add_argument("--admin-key-file", required=True, help="JSON printed by `app.cli admin create` (uses its api_key and, once, its password_link)")
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--api-url")
+    parser.add_argument("--admin-key-file", help="JSON printed by `app.cli admin create` (uses its api_key and, once, its password_link)")
+    parser.add_argument("--out")
+    parser.add_argument("--update-metadata", metavar="SEED_JSON", help="only replace the scientific metadata of the datasets in this seed's JSON")
     args = parser.parse_args()
+    if args.update_metadata:
+        return update_metadata(args.update_metadata)
+    if not (args.api_url and args.admin_key_file and args.out):
+        parser.error("--api-url, --admin-key-file and --out are required to seed")
 
     admin_info = json.loads(Path(args.admin_key_file).read_text())
     admin_key = admin_info["api_key"]
@@ -173,7 +230,8 @@ def main():
                                          "data_format": "ScopeFoundryH5", "measurement": "hyperspec_map"})
     b = admin.call("POST", "/datasets", {"dataset_name": f"Shared image {suffix}", "project_mfid": project["unique_id"],
                                          "data_format": "Other", "measurement": "imaging"})
-    admin.call("POST", f"/resources/{a['unique_id']}/metadata", {"temperature_K": 295, "objective": "100x"})
+    admin.call("POST", f"/resources/{a['unique_id']}/metadata", SCIENTIFIC_METADATA["dataset_a"])
+    admin.call("POST", f"/resources/{b['unique_id']}/metadata", SCIENTIFIC_METADATA["dataset_b"])
 
     files_a = {
         "scan.h5": admin.upload(a["unique_id"], "scan.h5", scopefoundry_like_h5()),

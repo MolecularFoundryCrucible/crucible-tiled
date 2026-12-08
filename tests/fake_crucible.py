@@ -7,6 +7,7 @@ Signed download URLs point at /blobs/..., which serves Range requests, refuses H
 from __future__ import annotations
 
 import hashlib
+import json
 import io
 import os
 import secrets
@@ -84,7 +85,7 @@ def _file(mfid, dataset_mfid, filename):
 DATASETS = {
     "ds-a": {
         "record": {"unique_id": "ds-a", "public": False, "dataset_name": "Hyperspectral scan", "data_format": "ScopeFoundryH5",
-                   "measurement": "hyperspec", "scientific_metadata": {"temperature_K": 295}},
+                   "measurement": "hyperspec", "scientific_metadata": {"temperature_K": 295, "sample": {"name": "graphene flake"}}},
         "files": [_file("file-scan", "ds-a", "scan.h5"), _file("file-notes", "ds-a", "notes.txt"), _file("file-second", "ds-a", "sub/second.h5"),
                   _file("file-image", "ds-a", "image.tif"), _file("file-table", "ds-a", "table.csv"),
                   _file("file-evil", "ds-a", "../ds-b/b.h5")],
@@ -92,13 +93,13 @@ DATASETS = {
     },
     "ds-c": {
         "record": {"unique_id": "ds-c", "public": False, "dataset_name": "Crafted links", "data_format": "Other",
-                   "measurement": "none", "scientific_metadata": {}},
+                   "measurement": "none", "scientific_metadata": {"comment": "copied from a hyperspectral run"}},
         "files": [_file("file-linked", "ds-c", "linked.h5")],
         "readers": {"alice"},
     },
     "ds-b": {
         "record": {"unique_id": "ds-b", "public": False, "dataset_name": "Second sample", "data_format": "Other",
-                   "measurement": "imaging", "scientific_metadata": {}},
+                   "measurement": "imaging", "scientific_metadata": {"note": "second pass"}},
         "files": [_file("file-b", "ds-b", "b.h5")],
         "readers": {"alice", "bob"},
     },
@@ -149,11 +150,27 @@ def list_datasets(offset: int = 0, limit: int = 100, include_total: bool = False
     return {"items": rows[offset : offset + limit], "total": len(rows) if include_total else None, "limit": limit, "offset": offset}
 
 
+# Other kinds of resources also have metadata; metadata search returns them too.
+OTHER_RESOURCES = [{"unique_id": "sample-1", "resource_type": "sample", "readers": {"alice", "bob"},
+                    "scientific_metadata": {"material": "graphene"}}]
+
+
 @app.get("/datasets/search")
-def search(q: str, limit: int = 50, authorization: str | None = Header(None)):
+def search(q: str = Query(min_length=3, max_length=200), limit: int = 50, authorization: str | None = Header(None)):
     user = _user(authorization)
     rows = [d["record"] for d in DATASETS.values() if user in d["readers"] and q.lower() in d["record"]["dataset_name"].lower()]
     return {"items": rows[:limit], "limit": limit}
+
+
+@app.get("/resources/metadata/search")
+def search_metadata(q: str = Query(min_length=3), limit: int = 20, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    resources = [{**d["record"], "resource_type": "dataset", "readers": d["readers"]} for d in DATASETS.values()] + OTHER_RESOURCES
+    terms = q.lower().split()
+    rows = [{"unique_id": r["unique_id"], "resource_type": r["resource_type"], "scientific_metadata": r["scientific_metadata"]}
+            for r in resources
+            if user in r["readers"] and all(t in json.dumps(r["scientific_metadata"], ensure_ascii=False).lower() for t in terms)]
+    return {"items": rows[:limit], "limit": limit, "next_cursor": None}
 
 
 @app.get("/datasets/{mfid}")

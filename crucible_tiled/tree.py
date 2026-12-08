@@ -109,6 +109,8 @@ async def _crucible(coro):
         detail = f"Crucible answered {status} for {err.request.url.path}: {err.response.text[:500]}"
         if status == 503:
             raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "30"}) from None
+        if status == 422:  # e.g. a search text under 3 characters: the caller's request, not a server fault
+            raise HTTPException(status_code=400, detail=detail) from None
         raise HTTPException(status_code=502, detail=detail) from None
     except httpx.TransportError as err:
         raise HTTPException(status_code=502, detail=f"Could not reach Crucible: {err}") from None
@@ -235,7 +237,21 @@ class DatasetsContainer(ContainerAdapter):
 
     # --- listing --------------------------------------------------------------------
     async def _text_results(self):
-        return await _crucible(self._ctx.client.search_datasets(self.credential, self.text))
+        """Datasets whose name or scientific metadata matches the text: name matches first.
+
+        Each Crucible search returns at most 50 results, so at most 100 are listed.
+        """
+        client = self._ctx.client
+        by_name, by_metadata = await asyncio.gather(
+            _crucible(client.search_datasets(self.credential, self.text)),
+            _crucible(client.search_metadata(self.credential, self.text)),
+        )
+        seen, results = set(), []
+        for record in [*by_name, *by_metadata]:
+            if record["unique_id"] not in seen:
+                seen.add(record["unique_id"])
+                results.append(record)
+        return results
 
     async def exact_len(self):
         if self.text:

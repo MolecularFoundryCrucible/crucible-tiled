@@ -45,12 +45,15 @@ The seed creates a project and two datasets:
 - **A:** private to the administrator. It holds an HDF5 file shaped like a ScopeFoundry file, a TIFF, a CSV and a text file.
 - **B:** shared at `viewer` with a new service account that has no platform role.
 
+Both get scientific metadata (`SCIENTIFIC_METADATA` in the seed script): nested objects, lists, numbers, booleans, `null` and non-ASCII text. The tests check that Tiled reports it exactly, and that an edit in Crucible shows up at once. To give datasets seeded earlier the current metadata, without creating new ones, run `uv run python scripts/seed_selfhost.py --update-metadata selfhost.json`.
+
 If `admin.json` still has its one-time password link, the seed also sets the administrator's password. The tests then sign in the way nano-crucible does and use a real OAuth access token. `admin.json` and `selfhost.json` hold credentials, so keep them out of git and synced folders.
 
 The tests cover:
 - **Credentials:** a real `crucible_` API key through the Tiled client, as `Bearer`, as `Apikey` and as `?api_key=`; a nano-crucible sign-in token; 401 for a missing or bad credential.
 - **Permissions:** the reader sees only dataset B and gets 404 for dataset A, including direct data URLs. Revoking the reader's grant applies at once while the copy is still cached.
-- **Data:** HDF5 metadata and slices, TIFF, CSV, and search through the real `GET /datasets` and `/datasets/search`.
+- **Scientific metadata:** reported exactly, with its nesting and JSON types, through the Tiled client and plain HTTP. The reader sees dataset B's. An edit in Crucible (a `PATCH`, which merges) shows up on the next request.
+- **Data:** HDF5 metadata and slices, TIFF, CSV, and search through the real `GET /datasets`, `/datasets/search` and `/resources/metadata/search`, including that metadata matches respect permissions.
 - **The cache:** a file is copied once and served to every caller who is allowed to read it. A file replaced in Crucible is served fresh.
 
 Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80%`).
@@ -80,7 +83,7 @@ Sizes are given in bytes, as `500G`, or as a percentage of the cache volume (`80
 - **Files.** A file becomes a node when Tiled has an adapter for its extension: Tiled's own extension table plus `.emd`, `.he5`, `.nx5`, `.tif` and `.tiff`. Raw bytes and zarr directories are skipped. A filename that would point outside its dataset (`../x`) is never served. The dataset's `files` metadata lists every file and says whether it is served.
 - **Search** supports:
   - `Eq` and `In` (one value) on the `GET /datasets` filter fields, with or without the `crucible.` prefix.
-  - `FullText`, which goes to `GET /datasets/search`.
+  - `FullText`, which matches dataset names (`GET /datasets/search`) and words anywhere in a dataset's scientific metadata (`GET /resources/metadata/search`). Name matches are listed first, and a dataset matching both is listed once. Several words must all match. Numbers aren't matched, and each search returns at most 50 datasets. Text under 3 characters returns a 400.
 
   Any other query returns a 400.
 - **`local_cache.py`** is the cache. Its module docstring gives the full design.
@@ -152,5 +155,5 @@ HDF5 files larger than `CRUCIBLE_TILED_COPY_MAX` are not copied first. `remote_h
 - **Usage is computed by scanning the cache** when a download needs space. That's fine up to about 10^5 files; a larger cache should keep an index in SQLite.
 - **Formats that span several files** (zarr stores, TIFF sequences) aren't served yet. Their files do land at the right relative paths, so serving them is a matter of mapping them to Tiled's sequence and zarr adapters.
 - **Several Tiled VMs** would each keep their own cache.
-- **Not done:** cursor paging, search inside `scientific_metadata`, MRC/SER/DM4 adapters, and writes.
+- **Not done:** cursor paging, `Eq` filters on `scientific_metadata` keys, MRC/SER/DM4 adapters, and writes.
 - **Tested against crucible-selfhost** (Crucible API 4.3.0, SeaweedFS behind Caddy), not against the Molecular Foundry deployment or AWS S3.

@@ -37,6 +37,7 @@ from crucible_tiled.app import create_app
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import seed_selfhost  # noqa: E402
 
+SEEDED = seed_selfhost.SCIENTIFIC_METADATA  # seeded datasets older than this: run the seed with --update-metadata
 CONFIG = os.environ.get("CRUCIBLE_SELFHOST_CONFIG")
 EXTERNAL_URL = os.environ.get("CRUCIBLE_TILED_URL")
 pytestmark = pytest.mark.skipif(not CONFIG, reason="set CRUCIBLE_SELFHOST_CONFIG to run against a live Crucible")
@@ -142,7 +143,7 @@ def test_revoked_access_applies_at_once_despite_local_copy(url, cfg, admin):
 def test_metadata(url, cfg):
     a = from_uri(url, api_key=cfg["admin_key"])["datasets"][cfg["dataset_a"]]
     assert a.metadata["crucible"]["data_format"] == "ScopeFoundryH5"
-    assert a.metadata["scientific_metadata"] == {"temperature_K": 295, "objective": "100x"}
+    assert a.metadata["scientific_metadata"] == SEEDED["dataset_a"]
     assert {f["filename"]: f["served"] for f in a.metadata["files"]} == {
         "scan.h5": True, "images/frame.tif": True, "table.csv": True, "notes.txt": False}
     assert sorted(a) == ["images", "scan.h5", "table.csv"]
@@ -150,6 +151,38 @@ def test_metadata(url, cfg):
     assert scan.metadata["ScopeFoundry_type"] == "Measurement"
     assert scan["measurement/hyperspec_map"].metadata["exposure_s"] == 0.25
     assert sorted(scan["hardware"]) == [f"device{i}" for i in range(5)]
+
+
+def test_scientific_metadata_keeps_its_structure_and_types(url, cfg):
+    sm = from_uri(url, api_key=cfg["admin_key"])["datasets"][cfg["dataset_a"]].metadata["scientific_metadata"]
+    assert sm["sample"]["name"] == "MoS₂ monolayer flake"  # non-ASCII text
+    assert sm["sample"]["tags"] == ["2D", "TMD", "exfoliated"]  # lists
+    assert sm["hardware"]["laser"]["wavelength_nm"] == 532.0 and isinstance(sm["hardware"]["laser"]["wavelength_nm"], float)
+    assert sm["hardware"]["spectrometer"]["grating_lines_per_mm"] == 600 and isinstance(sm["hardware"]["spectrometer"]["grating_lines_per_mm"], int)
+    assert sm["hardware"]["laser"]["connected"] is True and sm["scan"]["snake"] is False
+    assert sm["hardware"]["camera"]["gain"] is None and "gain" in sm["hardware"]["camera"]  # null is kept, not dropped
+    assert sm["scan"]["origin_um"] == {"x": -3.0, "y": -2.0}
+    # The same JSON over plain HTTP, for clients other than Tiled's.
+    raw = api_get(url, f"metadata/datasets/{cfg['dataset_a']}", cfg["admin_key"]).json()
+    assert raw["data"]["attributes"]["metadata"]["scientific_metadata"] == SEEDED["dataset_a"]
+
+
+def test_shared_dataset_metadata_is_visible_to_its_reader(url, cfg):
+    b = from_uri(url, api_key=cfg["reader_key"])["datasets"][cfg["dataset_b"]]
+    assert b.metadata["scientific_metadata"] == SEEDED["dataset_b"]
+    assert b.metadata["scientific_metadata"]["illumination"]["led_nm"] == [470, 530, 625]
+
+
+def test_metadata_edit_is_seen_at_once(url, cfg, admin):
+    datasets = from_uri(url, api_key=cfg["admin_key"])["datasets"]
+    admin.call("PATCH", f"/resources/{cfg['dataset_a']}/metadata", {"hardware": {"laser": {"power_mW": 3.0}}, "reviewed": True})
+    try:
+        sm = datasets[cfg["dataset_a"]].metadata["scientific_metadata"]
+        assert sm["hardware"]["laser"] == {**SEEDED["dataset_a"]["hardware"]["laser"], "power_mW": 3.0}  # merged, not replaced
+        assert sm["reviewed"] is True
+    finally:
+        admin.call("POST", f"/resources/{cfg['dataset_a']}/metadata?overwrite=true", SEEDED["dataset_a"])
+    assert datasets[cfg["dataset_a"]].metadata["scientific_metadata"] == SEEDED["dataset_a"]
 
 
 def test_hdf5_slicing(url, cfg):
@@ -174,6 +207,23 @@ def test_search(url, cfg):
     assert cfg["dataset_b"] in set(datasets.search(FullText("Shared image")))
     reader = from_uri(url, api_key=cfg["reader_key"])["datasets"]
     assert cfg["dataset_a"] not in set(reader.search(FullText("Hyperspectral")))
+
+
+def test_full_text_searches_scientific_metadata(url, cfg):
+    datasets = from_uri(url, api_key=cfg["admin_key"])["datasets"]
+    # Words from nested values, written as stored: subscripts, slashes, hyphens.
+    for text in ("monolayer", "exfoliated flake", "MoS₂", "SiO₂/Si", "Room-temperature"):
+        assert cfg["dataset_a"] in set(datasets.search(FullText(text))), text
+    assert cfg["dataset_b"] in set(datasets.search(FullText("brightfield")))
+    assert cfg["dataset_a"] not in set(datasets.search(FullText("brightfield")))
+    # Metadata matches respect permissions: dataset A's words find nothing for the reader.
+    reader = from_uri(url, api_key=cfg["reader_key"])["datasets"]
+    assert cfg["dataset_a"] not in set(reader.search(FullText("monolayer")))
+    assert list(reader.search(FullText("brightfield"))) == [cfg["dataset_b"]]
+    # Crucible's 422 for a search text under 3 characters reaches the caller as 400.
+    response = httpx.get(f"{url}/api/v1/search/datasets", params={"filter[fulltext][condition][text]": "ab"},
+                         headers={"Authorization": f"Bearer {cfg['admin_key']}"}, timeout=60)
+    assert response.status_code == 400, response.text
 
 
 # --- the local cache ------------------------------------------------------------------
