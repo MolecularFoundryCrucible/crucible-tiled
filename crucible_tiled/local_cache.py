@@ -1,4 +1,4 @@
-"""Copies of Crucible files on the Tiled VM's disk, with a size budget and LRU eviction.
+"""Copies of Crucible files on the server's disk, with a size budget and LRU eviction.
 
 Layout under the cache root::
 
