@@ -193,3 +193,14 @@ def test_metrics_endpoint(tiled_url):
     response = httpx.get(f"{tiled_url}/metrics")
     assert response.status_code == 200
     assert "crucible_tiled_cache_hits" in response.text or "crucible_tiled_cache_misses" in response.text
+
+
+def test_copy_of_a_contiguous_dataset_is_sliced_by_h5py(tiled_app, tiled_url, monkeypatch):
+    from crucible_tiled import remote_hdf5
+
+    selections = []
+    direct_read = remote_hdf5._direct_read
+    monkeypatch.setattr(remote_hdf5, "_direct_read", lambda th, d, sel: selections.append(sel) or direct_read(th, d, sel))
+    frames = client(tiled_url, "alice-key")["datasets/ds-a/scan.h5/raw/frames"]
+    numpy.testing.assert_array_equal(frames[2, 3, 10:20], fake_crucible.FRAMES[2, 3, 10:20])
+    assert selections == [(2, 3, slice(10, 20, 1), slice(0, 256, 1))]  # the requested slice, not the whole dataset

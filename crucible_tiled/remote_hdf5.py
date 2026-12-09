@@ -20,6 +20,16 @@ is False):
    make the server read other files on its disk, other datasets' copies included.
    (For copies, which are real files, the guard limited to the dataset's own
    directory is what stops such links; see tree._open_adapter.)
+3. ``HDF5ArrayAdapter.read`` and ``read_block`` hand a simple slice straight to h5py
+   (``_direct_read``). Tiled serves an HDF5 dataset as a dask array with one task per
+   HDF5 chunk; a task reads its whole chunk and the slice is cut out afterwards. A
+   contiguous (unchunked) dataset has no chunks, so Tiled makes the whole dataset one
+   chunk, and every slice of it, however small, reads all of it: gigabytes of byte
+   ranges for one image plane, longer than any proxy waits. h5py reads only the bytes a
+   selection covers. Only arrays from a single file, with no slice or squeeze option,
+   read directly (the other cases keep Tiled's path), and only selections h5py takes as
+   numpy does: integers, slices with a positive step, and Ellipsis. This applies to
+   copies as well as to remote files.
 
 ``open_http`` first sends ``Range: bytes=0-0`` and requires a 206 answer: a server
 that ignores ranges would make fsspec fetch the whole file for every block. The
@@ -91,8 +101,10 @@ def _install_patches() -> None:
     if _patched or _patch_error:
         return
     try:
+        import dask.array
         import tiled
         import tiled.adapters.hdf5 as th
+        from tiled.ndslice import NDSlice
 
         if tiled.__version__ not in TESTED_TILED_VERSIONS:
             raise RuntimeError(f"Tiled {tiled.__version__} is not one of the tested versions {sorted(TESTED_TILED_VERSIONS)}")
@@ -109,12 +121,56 @@ def _install_patches() -> None:
                 filename = repr(filename)  # the name h5py reports for a file object
             return original_guard_init(self, filename, directories, open_kwargs)
 
+        original_array_from_uris = th.HDF5ArrayAdapter.from_uris.__func__
+        original_read = th.HDF5ArrayAdapter.read
+        original_read_block = th.HDF5ArrayAdapter.read_block
+
+        def array_from_uris(cls, *data_uris, dataset=None, slice=None, squeeze=False, **kwargs):
+            adapter = original_array_from_uris(cls, *data_uris, dataset=dataset, slice=slice, squeeze=squeeze, **kwargs)
+            array = adapter._array
+            # Tiled's own per-chunk graph (not the object-dtype or empty/scalar cases) of one file.
+            if (len(data_uris) == 1 and not slice and not squeeze and isinstance(array, dask.array.Array)
+                    and array.name.startswith("hdf5-stack-") and array.shape == tuple(adapter.structure().shape)):
+                adapter._direct = (data_uris[0], dataset, kwargs)
+            return adapter
+
+        def read(self, slice=NDSlice(...)):
+            selection = tuple(slice) if slice else ()
+            if getattr(self, "_direct", None) and _h5py_selection(selection):
+                return _direct_read(th, self._direct, selection)
+            return original_read(self, slice)
+
+        def read_block(self, block, slice=NDSlice(...)):
+            if getattr(self, "_direct", None):  # the block is plain slices; the rest is cut by numpy
+                data = _direct_read(th, self._direct, tuple(block.slice_from_chunks(self.structure().chunks)))
+                return data[tuple(slice)] if slice else data
+            return original_read_block(self, block, slice)
+
         th.path_from_uri = path_from_uri
         th.ReferenceGuard.__init__ = guard_init
+        th.HDF5ArrayAdapter.from_uris = classmethod(array_from_uris)
+        th.HDF5ArrayAdapter.read = read
+        th.HDF5ArrayAdapter.read_block = read_block
         _patched = True
     except Exception as err:  # any surprise: no range reads, files are copied
         _patch_error = str(err)
         logger.warning("HDF5 range reads are off: %s", err)
+
+
+def _h5py_selection(selection: tuple) -> bool:
+    """Whether h5py reads this selection exactly as numpy would index it."""
+    return all(
+        item is Ellipsis or (isinstance(item, int) and not isinstance(item, bool))
+        or (isinstance(item, slice) and (item.step is None or item.step > 0))
+        for item in selection
+    )
+
+
+def _direct_read(th, direct: tuple, selection: tuple):
+    """Read a selection of a dataset with h5py, which fetches only the bytes it covers."""
+    uri, dataset, open_kwargs = direct
+    with th.h5open(th.path_from_uri(uri), dataset, **open_kwargs) as ds:
+        return ds[selection]
 
 
 def available() -> bool:

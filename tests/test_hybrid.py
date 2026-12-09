@@ -86,6 +86,40 @@ def test_tiled_is_given_the_signed_url_and_probes_it_once(hybrid, url):
     assert any(uri.startswith("http") for uri in remote_hdf5._files)
 
 
+def _range_bytes(mfid):
+    total = 0
+    for file_mfid, rng in fake_crucible.BLOB_CALLS:
+        if file_mfid == mfid and rng:
+            start, end = rng.removeprefix("bytes=").split("-")
+            total += int(end) - int(start) + 1
+    return total
+
+
+def test_slice_of_a_contiguous_dataset_reads_only_its_bytes(url):
+    frames = from_uri(url, api_key="alice-key")["datasets/ds-a/scan.h5/raw/frames"]
+    assert frames.structure().chunks == tuple((n,) for n in fake_crucible.FRAMES.shape)  # one chunk: unchunked
+    plane = fake_crucible.FRAMES[2, 3].nbytes  # 128 KiB of the 2.6 MB dataset
+    fake_crucible.BLOB_CALLS.clear()
+    numpy.testing.assert_array_equal(frames[2, 3, :, :], fake_crucible.FRAMES[2, 3])
+    assert _range_bytes("file-scan") <= 2 * remote_hdf5.settings.block_size  # Tiled alone would read all 2.6 MB
+    numpy.testing.assert_array_equal(frames[1, :, 5, 10:20], fake_crucible.FRAMES[1, :, 5, 10:20])
+    numpy.testing.assert_array_equal(frames[..., ::7], fake_crucible.FRAMES[..., ::7])
+    assert plane < remote_hdf5.settings.block_size
+
+
+def test_selections_h5py_cannot_take_still_work(url):
+    frames = from_uri(url, api_key="alice-key")["datasets/ds-a/scan.h5/raw/frames"]
+    numpy.testing.assert_array_equal(frames[0, 0, ::-1, -3:], fake_crucible.FRAMES[0, 0, ::-1, -3:])
+    numpy.testing.assert_array_equal(frames[-1, -2], fake_crucible.FRAMES[-1, -2])
+    numpy.testing.assert_array_equal(frames.read(), fake_crucible.FRAMES)
+
+
+def test_chunked_dataset_reads_directly_too(url):
+    data = from_uri(url, api_key="alice-key")["datasets/ds-a/scan.h5/measurement/data"]
+    numpy.testing.assert_array_equal(data[5, 7:9], EXPECTED[5, 7:9])
+    numpy.testing.assert_array_equal(data[::3, 399], EXPECTED[::3, 399])
+
+
 def test_metadata_and_structure_match_the_copy(url):
     scan = from_uri(url, api_key="alice-key")["datasets/ds-a/scan.h5"]
     assert scan.metadata["instrument"] == "hyperspec"

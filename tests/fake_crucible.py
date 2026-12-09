@@ -27,6 +27,9 @@ def make_h5(build) -> bytes:
     return buffer.getvalue()
 
 
+FRAMES = numpy.arange(4 * 5 * 128 * 256, dtype="float32").reshape(4, 5, 128, 256)
+
+
 def _scan(f):
     f.attrs["instrument"] = "hyperspec"
     group = f.create_group("measurement")
@@ -34,6 +37,8 @@ def _scan(f):
     group.create_dataset("data", data=numpy.arange(600 * 400, dtype="float32").reshape(600, 400), chunks=(100, 100))
     group.create_dataset("wavelengths", data=numpy.linspace(400, 800, 400))
     f.create_dataset("settings/name", data="sample A")
+    # Contiguous (unchunked), as many instruments write: 2.6 MB, any slice of it is a few ranges.
+    f.create_dataset("raw/frames", data=FRAMES)
 
 
 def _second(f):

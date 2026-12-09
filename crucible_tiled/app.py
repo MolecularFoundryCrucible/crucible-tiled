@@ -42,6 +42,7 @@ from tiled.config import Authentication
 from tiled.server.app import build_app
 
 from .credentials import CrucibleCredentialsMiddleware
+from . import remote_hdf5
 from .login_page import LoginPage
 from .tree import CrucibleTree
 
@@ -65,6 +66,8 @@ def create_app(crucible_url: str | None = None, *, cache_dir: str | None = None,
         else env("CRUCIBLE_TILED_BACKGROUND_COPY", "false").lower() in ("1", "true", "yes"),
         transport=transport,
     )
+    # Tiled's HDF5 adapter patches (remote_hdf5.py): range reads, and direct h5py slices for copies too.
+    remote_hdf5.available()
     # No Tiled authentication and no Tiled access policy: Crucible decides access.
     # allow_anonymous_access lets requests through Tiled's single-user check, after
     # the middleware has taken the caller's credential off them.
