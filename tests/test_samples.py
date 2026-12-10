@@ -7,7 +7,7 @@ import pytest
 import uvicorn
 
 from tiled.client import from_uri
-from tiled.queries import Eq
+from tiled.queries import Eq, FullText
 from tiled.server.simple import ThreadedServer
 
 from crucible_tiled import tree
@@ -142,3 +142,44 @@ def test_long_sample_lists_are_marked_truncated(alice, monkeypatch):
     assert alice["datasets"]["ds-b"].metadata["samples_truncated"] is True
     substrate = alice["samples"]["smp-sub"]
     assert len(substrate.metadata["children"]) == 1 and substrate.metadata["children_truncated"] is True
+
+
+# --- full-text search -------------------------------------------------------------------
+
+def test_samples_full_text_matches_names_and_metadata(alice, bob):
+    assert list(alice["samples"].search(FullText("TF004272"))) == ["smp-film"]  # name
+    assert list(alice["samples"].search(FullText("MAPbI3"))) == ["smp-film"]  # scientific metadata
+    found = alice["samples"].search(FullText("wafer"))
+    assert list(found) == ["smp-sub"]
+    assert found["smp-sub"].metadata["scientific_metadata"]["orientation"] == "100"  # full records
+    assert list(alice["samples"].search(FullText("control"))) == ["smp-private"]
+    assert list(bob["samples"].search(FullText("control"))) == []  # not readable by bob
+    with pytest.raises(KeyError):
+        bob["samples"].search(FullText("control"))["smp-private"]
+    with pytest.raises(KeyError):
+        alice["samples"].search(FullText("wafer"))["smp-film"]  # not in the results
+
+
+def test_dataset_full_text_finds_datasets_through_their_samples(alice, bob):
+    # "TF004272" names the film; its datasets are ds-a and ds-b.
+    assert sorted(alice["datasets"].search(FullText("TF004272"))) == ["ds-a", "ds-b"]
+    assert list(bob["datasets"].search(FullText("TF004272"))) == ["ds-b"]  # bob cannot read ds-a
+    # Sample metadata too: only the private control has "control": true.
+    assert list(alice["datasets"].search(FullText("control"))) == ["ds-b"]
+    assert list(bob["datasets"].search(FullText("control"))) == []
+
+
+def test_dataset_matches_come_before_sample_matches(alice):
+    # "Hyperspectral" names ds-a and is in ds-c's metadata; "anneal" only in the film's metadata.
+    assert list(alice["datasets"].search(FullText("hyperspectral"))) == ["ds-a", "ds-c"]
+    assert sorted(alice["datasets"].search(FullText("anneal"))) == ["ds-a", "ds-b"]
+
+
+def test_dataset_search_uses_at_most_sample_search_datasets_samples(alice, monkeypatch):
+    monkeypatch.setattr(tree, "SAMPLE_SEARCH_DATASETS", 0)
+    assert list(alice["datasets"].search(FullText("TF004272"))) == []
+
+
+def test_sample_full_text_cannot_be_combined(alice):
+    with pytest.raises(Exception, match="cannot be combined"):
+        list(alice["samples"].search(FullText("wafer")).search(Eq("sample_type", "substrate")))

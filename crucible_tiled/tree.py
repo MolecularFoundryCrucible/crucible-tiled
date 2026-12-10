@@ -82,6 +82,9 @@ SAMPLE_FIELDS = (
 )
 # A sample's parents and children are listed by these fields.
 RELATED_SAMPLE_FIELDS = ("unique_id", "sample_name", "sample_type")
+# A full-text search on datasets also lists the datasets of the first this-many samples
+# matching the text (by name or scientific metadata): one Crucible call per sample.
+SAMPLE_SEARCH_DATASETS = 10
 # At most this many samples of a dataset, or parents or children of a sample, are listed;
 # "..._truncated": true in the metadata says there were more.
 SAMPLE_LIST_LIMIT = 100
@@ -262,21 +265,29 @@ class DatasetsContainer(ContainerAdapter):
 
     # --- listing --------------------------------------------------------------------
     async def _text_results(self):
-        """Datasets whose name or scientific metadata matches the text: name matches first.
+        """Datasets matching the text, in this order: by name, by scientific metadata, then
+        the datasets of samples matching it by name or scientific metadata.
 
-        Each Crucible search returns at most 50 results, so at most 100 are listed.
+        Each Crucible search returns at most 50 results, and the datasets of at most
+        SAMPLE_SEARCH_DATASETS samples (50 each) are added.
         """
         client = self._ctx.client
-        by_name, by_metadata = await asyncio.gather(
+        by_name, by_metadata, samples_by_name = await asyncio.gather(
             _crucible(client.search_datasets(self.credential, self.text)),
             _crucible(client.search_metadata(self.credential, self.text)),
+            _crucible(client.search_samples(self.credential, self.text)),
         )
-        seen, results = set(), []
-        for record in [*by_name, *by_metadata]:
-            if record["unique_id"] not in seen:
-                seen.add(record["unique_id"])
-                results.append(record)
-        return results
+        sample_ids = _unique_ids([*samples_by_name, *_of_type(by_metadata, "sample")])[:SAMPLE_SEARCH_DATASETS]
+        via_samples = await asyncio.gather(*(self._sample_datasets(mfid) for mfid in sample_ids))
+        return _unique([*by_name, *_of_type(by_metadata, "dataset"), *(r for page in via_samples for r in page)])
+
+    async def _sample_datasets(self, sample_mfid):
+        try:
+            page = await _crucible(self._ctx.client.list_datasets(
+                self.credential, offset=0, limit=50, filters={"sample_mfid": sample_mfid}, include_total=False))
+        except NoEntry:
+            return []  # e.g. a sample removed since the search
+        return page.items
 
     async def exact_len(self):
         if self.text:
@@ -341,21 +352,67 @@ class DatasetsContainer(ContainerAdapter):
         return 0  # Tiled calls exact_len instead
 
 
+def _of_type(results: list[dict], resource_type: str) -> list[dict]:
+    return [r for r in results if r.get("resource_type") == resource_type]
+
+
+def _unique(records: list[dict]) -> list[dict]:
+    """records without repeats of a unique_id, in their first order."""
+    seen, out = set(), []
+    for record in records:
+        if record["unique_id"] not in seen:
+            seen.add(record["unique_id"])
+            out.append(record)
+    return out
+
+
+def _unique_ids(records: list[dict]) -> list[str]:
+    return [r["unique_id"] for r in _unique(records)]
+
+
 class SamplesContainer(ContainerAdapter):
     """The samples this caller can read, as Crucible lists them."""
 
-    def __init__(self, context: Context, credential: str | None, filters: dict | None = None):
+    def __init__(self, context: Context, credential: str | None, filters: dict | None = None, text: str | None = None):
         self._ctx = context
         self.credential = credential
         self.filters = filters or {}
+        self.text = text
         super().__init__(ContainerStructure(keys=[]), metadata={})
 
     def search(self, query):
+        if isinstance(query, FullText):
+            if self.filters or self.text:
+                raise QueryValueError("A full-text query cannot be combined with other queries yet.")
+            return SamplesContainer(self._ctx, self.credential, text=query.text)
+        if self.text:
+            raise QueryValueError("A full-text query cannot be combined with other queries yet.")
         if isinstance(query, (Eq, In)):
             return SamplesContainer(self._ctx, self.credential, _filters_for(query, self.filters, SAMPLE_FILTER_FIELDS, "samples"))
         raise QueryValueError(f"Query type {type(query).__name__} is not supported on Crucible samples.")
 
+    async def _text_results(self):
+        """Samples whose name or scientific metadata matches the text: name matches first.
+
+        Each Crucible search returns at most 50 results, so at most 100 are listed. The
+        matches are then read in one call, so each is the full record with its metadata.
+        """
+        client = self._ctx.client
+        by_name, by_metadata = await asyncio.gather(
+            _crucible(client.search_samples(self.credential, self.text)),
+            _crucible(client.search_metadata(self.credential, self.text)),
+        )
+        ids = _unique_ids([*by_name, *_of_type(by_metadata, "sample")])
+        if not ids:
+            return []
+        page = await _crucible(client.list_samples(self.credential, offset=0, limit=len(ids), filters={"mfid": ids},
+                                                   include_total=False, include_metadata=True))
+        records = {r["unique_id"]: r for r in page.items}
+        return [records[mfid] for mfid in ids if mfid in records]
+
     async def exact_len(self):
+        if self.text:
+            return len(await self._text_results())
         page = await _crucible(self._ctx.client.list_samples(self.credential, offset=0, limit=1, filters=self.filters, include_total=True))
         return page.total
 
@@ -364,6 +421,9 @@ class SamplesContainer(ContainerAdapter):
 
     async def _page(self, cursor, limit, include_metadata):
         start = int(cursor or 0)
+        if self.text:
+            records = await self._text_results()
+            return records[start : start + limit], (str(start + limit) if start + limit < len(records) else None)
         page = await _crucible(self._ctx.client.list_samples(
             self.credential, offset=start, limit=limit, filters=self.filters, include_total=False, include_metadata=include_metadata))
         return page.items, (str(start + limit) if len(page.items) == limit else None)
@@ -380,7 +440,10 @@ class SamplesContainer(ContainerAdapter):
     async def lookup_adapter(self, segments):
         mfid, *rest = segments
         client = self._ctx.client
-        if self.filters:
+        if self.text:
+            if mfid not in {r["unique_id"] for r in await self._text_results()}:
+                raise NoEntry(segments)
+        elif self.filters:
             # Reached through a search: the sample must also match it.
             page = await _crucible(client.list_samples(
                 self.credential, offset=0, limit=1, filters={**self.filters, "mfid": mfid}, include_total=False))

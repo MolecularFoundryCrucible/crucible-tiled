@@ -69,16 +69,21 @@ class CrucibleClient:
         return body["items"]
 
     async def search_metadata(self, credential, q: str, *, limit: int = 50) -> list[dict]:
-        """Datasets whose scientific metadata matches q (GET /resources/metadata/search).
+        """Resources whose scientific metadata matches q (GET /resources/metadata/search), best first.
 
-        That search covers every kind of resource; only datasets are kept. A Crucible
-        without it (404) gives no metadata matches, so search falls back to names only.
+        Every kind of resource the caller may read, each with its resource_type: callers keep
+        the kinds they want. A Crucible without this search (404) gives no metadata matches,
+        so search falls back to names only.
         """
         try:
             body = await self._get(credential, "/resources/metadata/search", {"q": q, "limit": min(limit, 50)})
         except CrucibleNotFound:
             return []
-        return [r for r in body["items"] if r.get("resource_type") == "dataset"]
+        return body["items"]
+
+    async def search_samples(self, credential, q: str, *, limit: int = 50) -> list[dict]:
+        body = await self._get(credential, "/samples/search", {"q": q, "limit": min(limit, 50), "include_owner": "false"})
+        return body["items"]
 
     async def get_dataset(self, credential, mfid: str) -> dict:
         return await self._get(credential, f"/datasets/{mfid}", {"include_metadata": "true", "include_owner": "false"})

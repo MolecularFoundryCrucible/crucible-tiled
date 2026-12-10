@@ -183,7 +183,7 @@ def list_datasets(offset: int = 0, limit: int = 100, include_total: bool = False
 
 
 # Other kinds of resources also have metadata; metadata search returns them too.
-OTHER_RESOURCES = [{"unique_id": "sample-1", "resource_type": "sample", "readers": {"alice", "bob"},
+OTHER_RESOURCES = [{"unique_id": "project-1", "resource_type": "project", "readers": {"alice", "bob"},
                     "scientific_metadata": {"material": "graphene"}}]
 
 
@@ -197,7 +197,9 @@ def search(q: str = Query(min_length=3, max_length=200), limit: int = 50, author
 @app.get("/resources/metadata/search")
 def search_metadata(q: str = Query(min_length=3), limit: int = 20, authorization: str | None = Header(None)):
     user = _user(authorization)
-    resources = [{**d["record"], "resource_type": "dataset", "readers": d["readers"]} for d in DATASETS.values()] + OTHER_RESOURCES
+    resources = ([{**d["record"], "resource_type": "dataset", "readers": d["readers"]} for d in DATASETS.values()]
+                 + [{**s["record"], "resource_type": "sample", "readers": s["readers"]} for s in SAMPLES.values()]
+                 + OTHER_RESOURCES)
     terms = q.lower().split()
     rows = [{"unique_id": r["unique_id"], "resource_type": r["resource_type"], "scientific_metadata": r["scientific_metadata"]}
             for r in resources
@@ -228,6 +230,15 @@ def _readable_sample(user, mfid):
     if sample is None or user not in sample["readers"]:
         raise HTTPException(404 if sample is None else 403)
     return sample
+
+
+@app.get("/samples/search")
+def search_samples(q: str = Query(min_length=3, max_length=200), limit: int = 50, include_owner: bool = True,
+                   authorization: str | None = Header(None)):
+    user = _user(authorization)
+    rows = [_sample_out(s, False) for s in SAMPLES.values()
+            if user in s["readers"] and q.lower() in s["record"]["sample_name"].lower()]
+    return {"items": rows[:limit], "limit": limit}
 
 
 @app.get("/samples/{mfid}")

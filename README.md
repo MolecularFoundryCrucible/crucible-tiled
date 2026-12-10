@@ -74,12 +74,18 @@ The container's own settings (`WEB_CONCURRENCY`, `UVICORN_ROOT_PATH`, `UVICORN_F
 - **Samples.**
   - **On a dataset:** its `samples` metadata lists the samples linked to it that the caller may read, each with its own scientific metadata (`GET /samples?dataset_mfid=`). Parents and children aren't included there.
   - **Under `samples/{mfid}`:** the sample's metadata, plus its `parents` and `children` by id, name and type. Its `datasets` child lists the datasets linked to it, the same as `datasets/` filtered by `sample_mfid`.
-  - **Filtering:** `samples/` takes `Eq` and `In` on `sample_name`, `sample_type`, `public`, `project_id`, `project_mfid` and `dataset_mfid`. Full-text search on samples isn't supported yet.
+  - **Filtering:** `samples/` takes `Eq` and `In` on `sample_name`, `sample_type`, `public`, `project_id`, `project_mfid` and `dataset_mfid`, or `FullText` (see Search).
   - **Limits:** at most 100 samples, parents or children are listed; `samples_truncated`, `parents_truncated` or `children_truncated` says there were more.
   - **Extra calls only when needed:** Tiled looks up every segment of a path in turn, so a dataset or sample checks the request's path. It fetches its samples, or parents and children, only when it is the request's target, not when a file inside it is read.
 - **Search** supports:
   - `Eq` and `In` (one value) on the `GET /datasets` filter fields, with or without the `crucible.` prefix.
-  - `FullText`, which matches dataset names (`GET /datasets/search`) and words anywhere in a dataset's scientific metadata (`GET /resources/metadata/search`). Name matches are listed first, and a dataset matching both is listed once. Several words must all match. Numbers aren't matched, and each search returns at most 50 datasets. Text under 3 characters returns a 400.
+  - `FullText` on `datasets/`, which lists, in this order and each dataset once:
+    1. datasets whose name matches (`GET /datasets/search`);
+    2. datasets with the words anywhere in their scientific metadata (`GET /resources/metadata/search`);
+    3. the datasets of samples matching by name (`GET /samples/search`) or scientific metadata, for the first 10 such samples (`SAMPLE_SEARCH_DATASETS`, one `GET /datasets?sample_mfid=` each).
+  - `FullText` on `samples/`: samples whose name or scientific metadata matches, name matches first.
+
+  Several words must all match in metadata. Numbers aren't matched. Each Crucible search returns at most 50 results, and metadata search shares its 50 between datasets, samples and other records. Text under 3 characters returns a 400. A full-text query can't be combined with other queries.
 
   Any other query returns a 400.
 - **`login_page.py`** serves `/login`, the sign-in page for Tiled's web interface.
@@ -185,7 +191,7 @@ The tests cover:
 - **Permissions:** the reader sees only dataset B and gets 404 for dataset A, including direct data URLs. Revoking the reader's grant applies at once while the copy is still cached.
 - **Scientific metadata:** reported exactly, with its nesting and JSON types, through the Tiled client and plain HTTP. The reader sees dataset B's. An edit in Crucible (a `PATCH`, which merges) shows up on the next request.
 - **Data:** HDF5 metadata and slices, TIFF, CSV, and search through the real `GET /datasets`, `/datasets/search` and `/resources/metadata/search`, including that metadata matches respect permissions.
-- **Samples:** a dataset's samples with their metadata, per caller; a sample's parents, children and datasets, without the ones the reader may not read; filters on samples.
+- **Samples:** a dataset's samples with their metadata, per caller; a sample's parents, children and datasets, without the ones the reader may not read; filters on samples; full-text search for samples, and for datasets through their samples' names and metadata.
 - **The cache:** a file is copied once and served to every caller who is allowed to read it. A file replaced in Crucible is served fresh.
 - **Range reads:** large HDF5 files read through real SeaweedFS signed URLs, with revoked access and a replaced file. These tests run their own server with a copy threshold of 1 byte, so the small seeded files are range-read.
 

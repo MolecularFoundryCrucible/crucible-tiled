@@ -352,3 +352,22 @@ def test_samples_can_be_filtered(url, cfg, samples):
     flakes = c["samples"].search(Eq("sample_type", "flake")).search(Eq("project_mfid", cfg["project_mfid"]))
     assert list(flakes) == [samples["sample_film"]]
     assert list(c["samples"].search(Eq("dataset_mfid", cfg["dataset_a"]))) == [samples["sample_film"]]
+
+
+def test_samples_full_text_matches_names_and_metadata(url, cfg, samples):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    assert samples["sample_substrate"] in set(c["samples"].search(FullText("wafer")))  # name
+    found = c["samples"].search(FullText("PDMS stamp"))  # a nested metadata value
+    assert samples["sample_film"] in set(found)
+    assert found[samples["sample_film"]].metadata["scientific_metadata"] == SAMPLES["sample_film"][3]
+    reader = from_uri(url, api_key=cfg["reader_key"])
+    assert samples["sample_substrate"] not in set(reader["samples"].search(FullText("wafer")))
+
+
+def test_dataset_full_text_finds_datasets_through_their_samples(url, cfg, samples):
+    admin = from_uri(url, api_key=cfg["admin_key"])["datasets"]
+    assert {cfg["dataset_a"], cfg["dataset_b"]} <= set(admin.search(FullText("PDMS stamp")))  # the film's metadata
+    assert cfg["dataset_b"] in set(admin.search(FullText("Bare oxide control")))  # the control's name
+    reader = from_uri(url, api_key=cfg["reader_key"])["datasets"]
+    assert list(reader.search(FullText("PDMS stamp"))) == [cfg["dataset_b"]]  # dataset A is not shared
+    assert cfg["dataset_b"] not in set(reader.search(FullText("Bare oxide control")))  # the control is not shared
