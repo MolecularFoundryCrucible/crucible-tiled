@@ -297,3 +297,58 @@ def test_range_reads_see_a_replaced_file(range_app, cfg, admin):
         numpy.testing.assert_array_equal(c[f"datasets/{cfg['dataset_b']}/b.h5/image"].read(), numpy.full((32, 32), 9, dtype="uint16"))
     finally:
         admin.upload(cfg["dataset_b"], "b.h5", seed_selfhost.small_h5(), replace_file_mfid=cfg["files_b"]["b.h5"])
+
+
+# --- samples --------------------------------------------------------------------------
+
+SAMPLES = seed_selfhost.SAMPLES
+
+
+@pytest.fixture(scope="module")
+def samples(cfg):
+    if not all(key in cfg for key in SAMPLES):
+        pytest.skip("seed has no samples: run the seed with --add-samples")
+    return {key: cfg[key] for key in SAMPLES}
+
+
+def test_dataset_metadata_lists_its_samples(url, cfg, samples):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    listed = c["datasets"][cfg["dataset_a"]].metadata["samples"]
+    assert [s["unique_id"] for s in listed] == [samples["sample_film"]]
+    name, sample_type, description, metadata = SAMPLES["sample_film"]
+    assert (listed[0]["sample_name"], listed[0]["sample_type"], listed[0]["description"]) == (name, sample_type, description)
+    assert listed[0]["scientific_metadata"] == metadata
+    assert listed[0]["project"]["unique_id"] == cfg["project_mfid"]
+    on_b = c["datasets"][cfg["dataset_b"]].metadata["samples"]
+    assert sorted(s["unique_id"] for s in on_b) == sorted([samples["sample_film"], samples["sample_control"]])
+
+
+def test_reader_sees_only_the_samples_shared_with_it(url, cfg, samples):
+    reader = from_uri(url, api_key=cfg["reader_key"])
+    assert [s["unique_id"] for s in reader["datasets"][cfg["dataset_b"]].metadata["samples"]] == [samples["sample_film"]]
+    assert list(reader["samples"]) == [samples["sample_film"]]
+    film = reader["samples"][samples["sample_film"]]
+    assert film.metadata["parents"] == []  # the substrate is not shared with the reader
+    assert list(film["datasets"]) == [cfg["dataset_b"]]  # dataset A is not shared either
+    with pytest.raises(KeyError):
+        reader["samples"][samples["sample_control"]]
+
+
+def test_sample_node_has_parents_children_and_datasets(url, cfg, samples):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    film = c["samples"][samples["sample_film"]]
+    assert film.metadata["scientific_metadata"] == SAMPLES["sample_film"][3]
+    assert [p["unique_id"] for p in film.metadata["parents"]] == [samples["sample_substrate"]]
+    assert film.metadata["children"] == []
+    assert sorted(film["datasets"]) == sorted([cfg["dataset_a"], cfg["dataset_b"]])
+    substrate = c["samples"][samples["sample_substrate"]]
+    assert sorted(ch["unique_id"] for ch in substrate.metadata["children"]) == sorted([samples["sample_film"], samples["sample_control"]])
+    arr = c[f"samples/{samples['sample_film']}/datasets/{cfg['dataset_b']}/b.h5/image"]
+    numpy.testing.assert_array_equal(arr.read(), numpy.ones((32, 32), dtype="uint16"))
+
+
+def test_samples_can_be_filtered(url, cfg, samples):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    flakes = c["samples"].search(Eq("sample_type", "flake")).search(Eq("project_mfid", cfg["project_mfid"]))
+    assert list(flakes) == [samples["sample_film"]]
+    assert list(c["samples"].search(Eq("dataset_mfid", cfg["dataset_a"]))) == [samples["sample_film"]]

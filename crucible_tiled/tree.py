@@ -2,10 +2,15 @@
 
     /                                   CrucibleTree
       datasets/                         DatasetsContainer   (GET /datasets, searchable)
-        {dataset mfid}/                 DatasetNode         (GET /datasets/{mfid} + /files)
+        {dataset mfid}/                 DatasetNode         (GET /datasets/{mfid} + /files, and
+                                                             GET /samples?dataset_mfid= for its samples)
           {directory}/ ...              DirectoryNode       (from the files' relative paths)
             {file}/                     Tiled's own adapter for the file type, reading a
                                         local copy (see local_cache.py)
+      samples/                          SamplesContainer    (GET /samples, searchable)
+        {sample mfid}/                  SampleNode          (GET /samples/{mfid}, and its parents
+                                                             and children when it is the target)
+          datasets/                     DatasetsContainer   (GET /datasets?sample_mfid=)
 
 Every Crucible call is made with the caller's own credential (see credentials.py),
 so Crucible's permission checks decide what each caller can see. Tiled's own
@@ -40,7 +45,7 @@ from tiled.server.core import NoEntry
 from tiled.structures.container import ContainerStructure
 from tiled.utils import ensure_uri
 
-from .credentials import current_credential
+from .credentials import current_credential, is_request_target
 from .crucible import CrucibleClient, CrucibleNotFound
 from . import remote_hdf5
 from .local_cache import CacheFull, FileTooLarge, LocalFileCache, file_version, parse_size, safe_relative_path
@@ -67,6 +72,19 @@ FILTER_FIELDS = {
     "keyword", "public", "instrument_mfid", "instrument_id", "project_mfid",
     "project_id", "sample_mfid",
 }
+# Tiled Eq/In keys that map onto GET /samples filter parameters.
+SAMPLE_FILTER_FIELDS = {"sample_name", "sample_type", "public", "project_id", "project_mfid", "dataset_mfid"}
+# Fields kept from a Crucible sample record: in a sample node's "crucible" metadata, and in
+# the "samples" list of a dataset (with the sample's scientific_metadata).
+SAMPLE_FIELDS = (
+    "unique_id", "sample_name", "sample_type", "description", "timestamp", "public", "project",
+    "creation_time", "modification_time",
+)
+# A sample's parents and children are listed by these fields.
+RELATED_SAMPLE_FIELDS = ("unique_id", "sample_name", "sample_type")
+# At most this many samples of a dataset, or parents or children of a sample, are listed;
+# "..._truncated": true in the metadata says there were more.
+SAMPLE_LIST_LIMIT = 100
 # Fields kept from a Crucible dataset record in a node's "crucible" metadata.
 DATASET_FIELDS = (
     "unique_id", "dataset_name", "public", "timestamp", "size", "data_format",
@@ -114,6 +132,24 @@ async def _crucible(coro):
         raise HTTPException(status_code=502, detail=detail) from None
     except httpx.TransportError as err:
         raise HTTPException(status_code=502, detail=f"Could not reach Crucible: {err}") from None
+
+
+def _filters_for(query, filters: dict, fields: set, noun: str) -> dict:
+    """The filters of a container narrowed by a Tiled Eq or In query on one of fields."""
+    key = query.key.removeprefix("crucible.")
+    if key not in fields:
+        raise QueryValueError(f"Cannot filter {noun} on {query.key!r}. Supported keys: {sorted(fields)}")
+    if key in filters:
+        raise QueryValueError(f"Only one filter on {key!r} is supported.")
+    if isinstance(query, In):
+        if len(query.value) != 1:
+            raise QueryValueError("In() takes exactly one value for now.")
+        value = query.value[0]
+    else:
+        value = query.value
+    if isinstance(value, bool):
+        value = str(value).lower()
+    return {**filters, key: value}
 
 
 class _StaticContainer(ContainerAdapter):
@@ -192,11 +228,13 @@ class CrucibleTree(_StaticContainer):
             background_copy=bool(background_copy),
             remote=RemoteHDF5(route=cache._route),
         )
-        super().__init__(["datasets"], metadata={"crucible_url": crucible_url})
+        super().__init__(["datasets", "samples"], metadata={"crucible_url": crucible_url})
 
     async def _child(self, key):
         if key == "datasets":
             return DatasetsContainer(self._ctx, current_credential())
+        if key == "samples":
+            return SamplesContainer(self._ctx, current_credential())
         raise NoEntry([key])
 
 
@@ -219,20 +257,7 @@ class DatasetsContainer(ContainerAdapter):
         if self.text:
             raise QueryValueError("A full-text query cannot be combined with other queries yet.")
         if isinstance(query, (Eq, In)):
-            key = query.key.removeprefix("crucible.")
-            if key not in FILTER_FIELDS:
-                raise QueryValueError(f"Cannot filter datasets on {query.key!r}. Supported keys: {sorted(FILTER_FIELDS)}")
-            if key in self.filters:
-                raise QueryValueError(f"Only one filter on {key!r} is supported.")
-            if isinstance(query, In):
-                if len(query.value) != 1:
-                    raise QueryValueError("In() takes exactly one value for now.")
-                value = query.value[0]
-            else:
-                value = query.value
-            if isinstance(value, bool):
-                value = str(value).lower()
-            return DatasetsContainer(self._ctx, self.credential, {**self.filters, key: value})
+            return DatasetsContainer(self._ctx, self.credential, _filters_for(query, self.filters, FILTER_FIELDS, "datasets"))
         raise QueryValueError(f"Query type {type(query).__name__} is not supported on Crucible datasets.")
 
     # --- listing --------------------------------------------------------------------
@@ -294,16 +319,17 @@ class DatasetsContainer(ContainerAdapter):
                 matches = {r["unique_id"] for r in page.items}
             if mfid not in matches:
                 raise NoEntry(segments)
-        node = await self._dataset_node(mfid)
+        # Its samples only when the dataset itself is asked for, not a file inside it.
+        node = await self._dataset_node(mfid, with_samples=not rest and is_request_target(mfid))
         return await node.lookup_adapter(rest) if rest else node
 
-    async def _dataset_node(self, mfid):
+    async def _dataset_node(self, mfid, with_samples=True):
         client = self._ctx.client
-        dataset, files = await asyncio.gather(
-            _crucible(client.get_dataset(self.credential, mfid)),
-            _crucible(client.list_files(self.credential, mfid)),
-        )
-        return DatasetNode(self._ctx, self.credential, dataset, files)
+        calls = [_crucible(client.get_dataset(self.credential, mfid)), _crucible(client.list_files(self.credential, mfid))]
+        if with_samples:
+            calls.append(_dataset_samples(client, self.credential, mfid))
+        dataset, files, *samples = await asyncio.gather(*calls)
+        return DatasetNode(self._ctx, self.credential, dataset, files, samples[0] if samples else None)
 
     def __getitem__(self, key):
         raise KeyError(key)
@@ -313,6 +339,97 @@ class DatasetsContainer(ContainerAdapter):
 
     def __len__(self):
         return 0  # Tiled calls exact_len instead
+
+
+class SamplesContainer(ContainerAdapter):
+    """The samples this caller can read, as Crucible lists them."""
+
+    def __init__(self, context: Context, credential: str | None, filters: dict | None = None):
+        self._ctx = context
+        self.credential = credential
+        self.filters = filters or {}
+        super().__init__(ContainerStructure(keys=[]), metadata={})
+
+    def search(self, query):
+        if isinstance(query, (Eq, In)):
+            return SamplesContainer(self._ctx, self.credential, _filters_for(query, self.filters, SAMPLE_FILTER_FIELDS, "samples"))
+        raise QueryValueError(f"Query type {type(query).__name__} is not supported on Crucible samples.")
+
+    async def exact_len(self):
+        page = await _crucible(self._ctx.client.list_samples(self.credential, offset=0, limit=1, filters=self.filters, include_total=True))
+        return page.total
+
+    async def cursor_for_offset(self, offset):
+        return str(offset or 0)
+
+    async def _page(self, cursor, limit, include_metadata):
+        start = int(cursor or 0)
+        page = await _crucible(self._ctx.client.list_samples(
+            self.credential, offset=start, limit=limit, filters=self.filters, include_total=False, include_metadata=include_metadata))
+        return page.items, (str(start + limit) if len(page.items) == limit else None)
+
+    async def keys_page(self, cursor, limit):
+        records, next_cursor = await self._page(cursor, limit, include_metadata=False)
+        return [r["unique_id"] for r in records], next_cursor
+
+    async def items_page(self, cursor, limit):
+        # Listed from the page itself: parents and children only when a sample is asked for.
+        records, next_cursor = await self._page(cursor, limit, include_metadata=True)
+        return [(r["unique_id"], SampleNode(self._ctx, self.credential, r)) for r in records], next_cursor
+
+    async def lookup_adapter(self, segments):
+        mfid, *rest = segments
+        client = self._ctx.client
+        if self.filters:
+            # Reached through a search: the sample must also match it.
+            page = await _crucible(client.list_samples(
+                self.credential, offset=0, limit=1, filters={**self.filters, "mfid": mfid}, include_total=False))
+            if mfid not in {r["unique_id"] for r in page.items}:
+                raise NoEntry(segments)
+        if rest or not is_request_target(mfid):  # e.g. samples/{mfid}/datasets/...: its own record is enough
+            node = SampleNode(self._ctx, self.credential, await _crucible(client.get_sample(self.credential, mfid)))
+            return await node.lookup_adapter(rest)
+        sample, parents, children = await asyncio.gather(
+            _crucible(client.get_sample(self.credential, mfid)),
+            _crucible(client.related_samples(self.credential, mfid, "parents", limit=SAMPLE_LIST_LIMIT)),
+            _crucible(client.related_samples(self.credential, mfid, "children", limit=SAMPLE_LIST_LIMIT)),
+        )
+        return SampleNode(self._ctx, self.credential, sample, parents, children)
+
+    def __getitem__(self, key):
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0  # Tiled calls exact_len instead
+
+
+class SampleNode(_StaticContainer):
+    """One sample: its metadata, and the datasets linked to it under datasets/.
+
+    Its parents and children are in the metadata when the sample itself is asked for
+    (not when it is listed, or passed through on the way to its datasets).
+    """
+
+    def __init__(self, context, credential, sample: dict, parents=None, children=None):
+        self._ctx = context
+        self.credential = credential
+        self.mfid = sample["unique_id"]
+        metadata = {
+            "crucible": {k: sample.get(k) for k in SAMPLE_FIELDS},
+            "scientific_metadata": sample.get("scientific_metadata") or {},
+        }
+        for key, page in (("parents", parents), ("children", children)):
+            if page is not None:
+                _limited(metadata, key, page.items, lambda r: {k: r.get(k) for k in RELATED_SAMPLE_FIELDS}, page.total)
+        super().__init__(["datasets"], metadata=metadata)
+
+    async def _child(self, key):
+        if key == "datasets":
+            return DatasetsContainer(self._ctx, self.credential, {"sample_mfid": self.mfid})
+        raise NoEntry([key])
 
 
 class FileRef:
@@ -373,8 +490,29 @@ class DirectoryNode(_StaticContainer):
         return await open_file(self._ctx, self.credential, self.dataset_mfid, child)
 
 
+async def _dataset_samples(client: CrucibleClient, credential, mfid: str) -> list[dict]:
+    """The samples linked to a dataset that this caller may read, one more than SAMPLE_LIST_LIMIT."""
+    try:
+        page = await _crucible(client.list_samples(credential, offset=0, limit=SAMPLE_LIST_LIMIT + 1, filters={"dataset_mfid": mfid},
+                                                   include_total=False, include_metadata=True))
+    except NoEntry:
+        return []  # the dataset itself was readable; Crucible just lists no samples for it
+    return page.items
+
+
+def _sample_entry(record: dict) -> dict:
+    return {**{k: record.get(k) for k in SAMPLE_FIELDS}, "scientific_metadata": record.get("scientific_metadata") or {}}
+
+
+def _limited(metadata: dict, key: str, records: list[dict], make, total: int | None = None) -> None:
+    """metadata[key]: the first SAMPLE_LIST_LIMIT records, and key_truncated when there were more."""
+    metadata[key] = [make(r) for r in records[:SAMPLE_LIST_LIMIT]]
+    if len(records) > SAMPLE_LIST_LIMIT or (total is not None and total > len(metadata[key])):
+        metadata[f"{key}_truncated"] = True
+
+
 class DatasetNode(DirectoryNode):
-    def __init__(self, context, credential, dataset: dict, files: list[dict]):
+    def __init__(self, context, credential, dataset: dict, files: list[dict], samples: list[dict] | None = None):
         self.mfid = dataset["unique_id"]
         tree = _file_tree(files)
         served = {ref.record["mfid"] for ref in _iter_files(tree)}
@@ -386,6 +524,8 @@ class DatasetNode(DirectoryNode):
                 for f in files
             ],
         }
+        if samples is not None:  # None: a request for a file inside the dataset
+            _limited(metadata, "samples", samples, _sample_entry)
         super().__init__(context, credential, self.mfid, tree, metadata)
 
 

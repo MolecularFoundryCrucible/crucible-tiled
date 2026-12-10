@@ -15,8 +15,13 @@ from tiled.client import from_uri
 c = from_uri("https://staging.crucible.lbl.gov/tiled", api_key=CRUCIBLE_API_KEY)   # an ordinary Crucible API key
 ds = c["datasets"]["<dataset mfid>"]
 ds.metadata["scientific_metadata"]
+ds.metadata["samples"]                     # the dataset's samples, with their own scientific metadata
 ds["scan.h5"]["measurement/hyperspec/spec_map"][50, 50, :]
 ds["image.tif"].read()
+
+s = c["samples"]["<sample mfid>"]
+s.metadata["parents"], s.metadata["children"]
+list(s["datasets"])                        # the sample's datasets, browsable like c["datasets"]
 ```
 
 **Tiled's web interface** is at `/tiled/ui/browse/`. Sign in first at **`/tiled/login`**: paste a Crucible API key, and the page checks it with Crucible, stores it in the browser where the web interface reads it, and opens the browser view. "Sign out" there removes it. The web interface ignores `?api_key=` in the page address, so without signing in it silently shows the signed-out view. The key is kept in the browser's storage for the site, which every page on that site can read; a sign-in handed over by Crucible Hub would replace this (`login_page.py`).
@@ -61,11 +66,17 @@ The container's own settings (`WEB_CONCURRENCY`, `UVICORN_ROOT_PATH`, `UVICORN_F
 
 - **`credentials.py`** is an ASGI middleware in front of Tiled. It takes the Crucible credential from `Authorization: Bearer …`, from `Authorization: Apikey …` (which is how the Tiled client sends `api_key=`), or from `?api_key=`. It holds the credential in a context variable for the request and removes it before Tiled sees the request. It also marks every response `Cache-Control: private, no-store` and `Vary: Authorization`.
 - **`app.py`** calls Tiled's `build_app` with `allow_anonymous_access=True`. Tiled runs with no authentication and no access policy of its own. It also serves `/healthz` and the Prometheus metrics at `/metrics`.
-- **`tree.py`** defines `CrucibleTree` (`/datasets/{mfid}/{dir}/{file}/…`). Each node is created from Crucible responses fetched with the caller's credential:
+- **`tree.py`** defines `CrucibleTree` (`/datasets/{mfid}/{dir}/{file}/…` and `/samples/{mfid}/datasets/…`). Each node is created from Crucible responses fetched with the caller's credential:
   - Crucible answers 403 or 404 → Tiled returns 404.
   - Crucible answers 401 → Tiled returns 401.
   - A file is only reached through its dataset's node. So a local copy is only served to a caller Crucible has just listed the file for, and lost access applies on the next request.
 - **Files.** A file becomes a node when Tiled has an adapter for its extension: Tiled's own extension table plus `.emd`, `.he5`, `.nx5`, `.tif` and `.tiff`. Raw bytes and zarr directories are skipped. A filename that would point outside its dataset (`../x`) is never served. The dataset's `files` metadata lists every file and says whether it is served.
+- **Samples.**
+  - **On a dataset:** its `samples` metadata lists the samples linked to it that the caller may read, each with its own scientific metadata (`GET /samples?dataset_mfid=`). Parents and children aren't included there.
+  - **Under `samples/{mfid}`:** the sample's metadata, plus its `parents` and `children` by id, name and type. Its `datasets` child lists the datasets linked to it, the same as `datasets/` filtered by `sample_mfid`.
+  - **Filtering:** `samples/` takes `Eq` and `In` on `sample_name`, `sample_type`, `public`, `project_id`, `project_mfid` and `dataset_mfid`. Full-text search on samples isn't supported yet.
+  - **Limits:** at most 100 samples, parents or children are listed; `samples_truncated`, `parents_truncated` or `children_truncated` says there were more.
+  - **Extra calls only when needed:** Tiled looks up every segment of a path in turn, so a dataset or sample checks the request's path. It fetches its samples, or parents and children, only when it is the request's target, not when a file inside it is read.
 - **Search** supports:
   - `Eq` and `In` (one value) on the `GET /datasets` filter fields, with or without the `crucible.` prefix.
   - `FullText`, which matches dataset names (`GET /datasets/search`) and words anywhere in a dataset's scientific metadata (`GET /resources/metadata/search`). Name matches are listed first, and a dataset matching both is listed once. Several words must all match. Numbers aren't matched, and each search returns at most 50 datasets. Text under 3 characters returns a 400.
@@ -123,7 +134,7 @@ HDF5 files larger than `CRUCIBLE_TILED_COPY_MAX` are not copied first. `remote_h
   - Walking the 50 groups went from 204 Crucible calls to 2. Tiled's HDF5 adapter returns a group's children in a single response. Today's range reads for large files go through that same adapter, so they keep this.
   - Reading a copy against the chunking doesn't touch the network at all.
   - About 400 lines of custom HDF5 and range-reading code are gone.
-- **After the first access, each request still makes 2 Crucible calls,** `GET /datasets/{mfid}` and `GET /datasets/{mfid}/files`. These are the permission check, so they stay unless you accept a few seconds' delay before lost access applies.
+- **After the first access, each request still makes 2 Crucible calls,** `GET /datasets/{mfid}` and `GET /datasets/{mfid}/files`. These are the permission check, so they stay unless you accept a few seconds' delay before lost access applies. A request for the dataset itself, or a listing, makes a third: `GET /samples?dataset_mfid=`.
 - **Tiled quirks found:**
   - Tiled treats a root tree that has a `.context` attribute as its own SQL catalog.
   - `allow_anonymous_access` must be passed through `Authentication`, not `server_settings`.
@@ -165,6 +176,8 @@ The seed creates a project and two datasets:
 
 Both get scientific metadata (`SCIENTIFIC_METADATA` in the seed script): nested objects, lists, numbers, booleans, `null` and non-ASCII text. The tests check that Tiled reports it exactly, and that an edit in Crucible shows up at once. To give datasets seeded earlier the current metadata, without creating new ones, run `uv run python scripts/seed_selfhost.py --update-metadata selfhost.json`.
 
+The seed also creates samples (`SAMPLES`): a substrate, a film made from it that is linked to both datasets and shared with the reader, and a control on dataset B that only the administrator may read. To add them to a seed made earlier, run `uv run python scripts/seed_selfhost.py --add-samples selfhost.json`.
+
 If `admin.json` still has its one-time password link, the seed also sets the administrator's password. The tests then sign in the way nano-crucible does and use a real OAuth access token. `admin.json` and `selfhost.json` hold credentials, so keep them out of git and synced folders.
 
 The tests cover:
@@ -172,6 +185,7 @@ The tests cover:
 - **Permissions:** the reader sees only dataset B and gets 404 for dataset A, including direct data URLs. Revoking the reader's grant applies at once while the copy is still cached.
 - **Scientific metadata:** reported exactly, with its nesting and JSON types, through the Tiled client and plain HTTP. The reader sees dataset B's. An edit in Crucible (a `PATCH`, which merges) shows up on the next request.
 - **Data:** HDF5 metadata and slices, TIFF, CSV, and search through the real `GET /datasets`, `/datasets/search` and `/resources/metadata/search`, including that metadata matches respect permissions.
+- **Samples:** a dataset's samples with their metadata, per caller; a sample's parents, children and datasets, without the ones the reader may not read; filters on samples.
 - **The cache:** a file is copied once and served to every caller who is allowed to read it. A file replaced in Crucible is served fresh.
 - **Range reads:** large HDF5 files read through real SeaweedFS signed URLs, with revoked access and a replaced file. These tests run their own server with a copy threshold of 1 byte, so the small seeded files are range-read.
 

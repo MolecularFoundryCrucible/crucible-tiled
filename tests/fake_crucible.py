@@ -110,6 +110,27 @@ DATASETS = {
     },
 }
 
+# Samples: a substrate, a film made from it (linked to ds-a and ds-b), and one only alice may read.
+SAMPLES = {
+    "smp-sub": {"record": {"unique_id": "smp-sub", "sample_name": "Si wafer 7", "sample_type": "substrate", "public": False,
+                           "description": "100 mm silicon", "scientific_metadata": {"orientation": "100", "thickness_um": 525}},
+                "readers": {"alice", "bob"}, "parents": [], "datasets": []},
+    "smp-film": {"record": {"unique_id": "smp-film", "sample_name": "TF004272", "sample_type": "thin film", "public": False,
+                            "description": "perovskite film", "scientific_metadata": {"composition": "MAPbI3", "anneal_C": 100}},
+                 "readers": {"alice", "bob"}, "parents": ["smp-sub"], "datasets": ["ds-a", "ds-b"]},
+    "smp-private": {"record": {"unique_id": "smp-private", "sample_name": "Alice's control", "sample_type": "thin film", "public": False,
+                               "description": None, "scientific_metadata": {"control": True}},
+                    "readers": {"alice"}, "parents": ["smp-sub"], "datasets": ["ds-b"]},
+}
+
+
+def _sample_out(sample, include_metadata):
+    record = dict(sample["record"])
+    if not include_metadata:
+        record.pop("scientific_metadata")
+    return record
+
+
 SIGNATURES: dict[str, str] = {}  # signature -> file mfid
 BLOB_CALLS: list[tuple[str, str | None]] = []  # (file mfid, Range header) for every storage request
 IGNORE_RANGE = False  # storage that answers every GET with the whole file
@@ -144,11 +165,17 @@ async def record(request: Request, call_next):
 
 @app.get("/datasets")
 def list_datasets(offset: int = 0, limit: int = 100, include_total: bool = False, include_owner: bool = True,
-                  data_format: str | None = None, mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
+                  data_format: str | None = None, sample_mfid: str | None = None, mfid: list[str] | None = Query(None),
+                  authorization: str | None = Header(None)):
     user = _user(authorization)
     rows = [d["record"] for d in DATASETS.values() if user in d["readers"]]
     if data_format:
         rows = [r for r in rows if r["data_format"] == data_format]
+    if sample_mfid:
+        sample = SAMPLES.get(sample_mfid)
+        if sample is None or user not in sample["readers"]:
+            raise HTTPException(404)
+        rows = [r for r in rows if r["unique_id"] in sample["datasets"]]
     if mfid:
         rows = [r for r in rows if r["unique_id"] in mfid]
     rows = sorted(rows, key=lambda r: r["unique_id"], reverse=True)
@@ -176,6 +203,50 @@ def search_metadata(q: str = Query(min_length=3), limit: int = 20, authorization
             for r in resources
             if user in r["readers"] and all(t in json.dumps(r["scientific_metadata"], ensure_ascii=False).lower() for t in terms)]
     return {"items": rows[:limit], "limit": limit, "next_cursor": None}
+
+
+@app.get("/samples")
+def list_samples(offset: int = 0, limit: int = 100, include_total: bool = False, include_owner: bool = True,
+                 include_metadata: bool = False, sample_type: str | None = None, dataset_mfid: str | None = None,
+                 mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
+    user = _user(authorization)
+    samples = [s for s in SAMPLES.values() if user in s["readers"]]
+    if dataset_mfid:
+        _readable(user, dataset_mfid)
+        samples = [s for s in samples if dataset_mfid in s["datasets"]]
+    if sample_type:
+        samples = [s for s in samples if s["record"]["sample_type"] == sample_type]
+    if mfid:
+        samples = [s for s in samples if s["record"]["unique_id"] in mfid]
+    samples = sorted(samples, key=lambda s: s["record"]["unique_id"], reverse=True)
+    rows = [_sample_out(s, include_metadata) for s in samples]
+    return {"items": rows[offset : offset + limit], "total": len(rows) if include_total else None, "limit": limit, "offset": offset}
+
+
+def _readable_sample(user, mfid):
+    sample = SAMPLES.get(mfid)
+    if sample is None or user not in sample["readers"]:
+        raise HTTPException(404 if sample is None else 403)
+    return sample
+
+
+@app.get("/samples/{mfid}")
+def get_sample(mfid: str, include_metadata: bool = False, authorization: str | None = Header(None)):
+    return _sample_out(_readable_sample(_user(authorization), mfid), include_metadata)
+
+
+@app.get("/samples/{mfid}/{relation}")
+def related_samples(mfid: str, relation: str, limit: int = 100, offset: int = 0, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    sample = _readable_sample(user, mfid)
+    if relation == "parents":
+        related = [SAMPLES[p] for p in sample["parents"]]
+    elif relation == "children":
+        related = [s for s in SAMPLES.values() if mfid in s["parents"]]
+    else:
+        raise HTTPException(404)
+    rows = [_sample_out(s, False) for s in related if user in s["readers"]]
+    return {"items": rows[offset : offset + limit], "total": len(rows), "limit": limit, "offset": offset}
 
 
 @app.get("/datasets/{mfid}")

@@ -27,8 +27,19 @@ credential_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+# The request's path, so a node can tell whether it is what the request asks for or a
+# step on the way: Tiled looks up every segment of a path in turn and does not say.
+path_var: contextvars.ContextVar[str] = contextvars.ContextVar("crucible_request_path", default="")
+
+
 def current_credential() -> str | None:
     return credential_var.get()
+
+
+def is_request_target(segment: str) -> bool:
+    """Whether segment is the last segment of the request's path (True when it is absent)."""
+    parts = [p for p in path_var.get().split("/") if p]
+    return segment not in parts or parts[-1] == segment
 
 
 def _split_authorization(value: str) -> str | None:
@@ -67,6 +78,7 @@ class CrucibleCredentialsMiddleware:
 
         scope = dict(scope, headers=headers, query_string=query_string)
         token = credential_var.set(credential)
+        path_token = path_var.set(scope.get("path", ""))
         try:
             if scope["type"] == "http":
                 await self.app(scope, receive, _private_responses(send))
@@ -74,6 +86,7 @@ class CrucibleCredentialsMiddleware:
                 await self.app(scope, receive, send)
         finally:
             credential_var.reset(token)
+            path_var.reset(path_token)
 
 
 def _private_responses(send):

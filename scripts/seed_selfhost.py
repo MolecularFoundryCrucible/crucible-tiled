@@ -9,6 +9,9 @@ Creates, as the given administrator:
   that has no platform role, so it sees only what is shared with it;
 * scientific metadata on both (``SCIENTIFIC_METADATA``): nested objects, lists,
   numbers, booleans, null and non-ASCII text;
+* samples (``SAMPLES``): a substrate, a film made from it linked to both datasets
+  and shared with the service account, and a control on dataset B that only the
+  administrator may read, each with its own scientific metadata;
 * if the admin JSON still has its one-time ``password_link``: a password for the
   administrator, so tests can sign in as nano-crucible does and get a real
   OAuth access token.
@@ -23,6 +26,10 @@ To replace the scientific metadata of datasets seeded earlier with the current
 ``SCIENTIFIC_METADATA``, without creating new ones:
 
     uv run python scripts/seed_selfhost.py --update-metadata selfhost.json
+
+To add the samples to a seed made before they existed (adds their MFIDs to the file):
+
+    uv run python scripts/seed_selfhost.py --add-samples selfhost.json
 """
 
 from __future__ import annotations
@@ -87,6 +94,44 @@ SCIENTIFIC_METADATA = {
         "calibrated": True,
     },
 }
+
+# Samples: name, type, description, scientific metadata. The film is made from the
+# substrate, is linked to both datasets and is shared with the service account; the
+# substrate and the control are the administrator's only.
+SAMPLES = {
+    "sample_substrate": ("Si wafer 7", "substrate", "100 mm silicon, thermal oxide",
+                         {"orientation": "100", "oxide_nm": 285, "supplier": "Tiled test"}),
+    "sample_film": ("MoS₂ flake F12", "flake", "Exfoliated monolayer on the wafer",
+                    {"layers": 1, "area_um2": 140.5, "transfer": {"method": "PDMS stamp", "annealed": False}}),
+    "sample_control": ("Bare oxide control", "control", None, {"cleaned": True}),
+}
+
+
+def add_samples(admin, cfg: dict) -> dict:
+    """Create SAMPLES and their links in the seed's project; return their MFIDs by key."""
+    ids = {}
+    for key, (name, sample_type, description, metadata) in SAMPLES.items():
+        body = {"sample_name": name, "sample_type": sample_type, "project_mfid": cfg["project_mfid"]}
+        if description:
+            body["description"] = description
+        ids[key] = admin.call("POST", "/samples", body)["unique_id"]
+        admin.call("POST", f"/resources/{ids[key]}/metadata", metadata)
+    admin.call("POST", f"/samples/{ids['sample_substrate']}/children/{ids['sample_film']}")
+    admin.call("POST", f"/samples/{ids['sample_substrate']}/children/{ids['sample_control']}")
+    for dataset in ("dataset_a", "dataset_b"):
+        admin.call("POST", f"/datasets/{cfg[dataset]}/samples/{ids['sample_film']}")
+    admin.call("POST", f"/datasets/{cfg['dataset_b']}/samples/{ids['sample_control']}")
+    admin.call("PUT", f"/resources/{ids['sample_film']}/access/users/{cfg['reader_name']}", {"permission": "viewer"})
+    return ids
+
+
+def add_samples_to(config_path: str) -> None:
+    cfg = json.loads(Path(config_path).read_text())
+    if all(key in cfg for key in SAMPLES):
+        sys.exit(f"{config_path} already has its samples")
+    cfg.update(add_samples(Crucible(cfg["api_url"], cfg["admin_key"]), cfg))
+    Path(config_path).write_text(json.dumps(cfg, indent=2))
+    print("added samples: " + ", ".join(f"{key} {cfg[key]}" for key in SAMPLES))
 
 
 def crc32c(data: bytes) -> str:
@@ -213,9 +258,12 @@ def main():
     parser.add_argument("--admin-key-file", help="JSON printed by `app.cli admin create` (uses its api_key and, once, its password_link)")
     parser.add_argument("--out")
     parser.add_argument("--update-metadata", metavar="SEED_JSON", help="only replace the scientific metadata of the datasets in this seed's JSON")
+    parser.add_argument("--add-samples", metavar="SEED_JSON", help="only add the samples to a seed made before they existed")
     args = parser.parse_args()
     if args.update_metadata:
         return update_metadata(args.update_metadata)
+    if args.add_samples:
+        return add_samples_to(args.add_samples)
     if not (args.api_url and args.admin_key_file and args.out):
         parser.error("--api-url, --admin-key-file and --out are required to seed")
 
@@ -265,6 +313,7 @@ def main():
         "files_a": {name: f["mfid"] for name, f in files_a.items()},
         "files_b": {name: f["mfid"] for name, f in files_b.items()},
     }
+    out.update(add_samples(admin, out))
     Path(args.out).write_text(json.dumps(out, indent=2))
     Path(args.out).chmod(0o600)
     print(f"seeded: dataset A {a['unique_id']} (private), dataset B {b['unique_id']} (shared with {reader_name})")

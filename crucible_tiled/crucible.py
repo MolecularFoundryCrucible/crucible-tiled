@@ -49,6 +49,21 @@ class CrucibleClient:
         body = await self._get(credential, "/datasets", params)
         return Page(body["items"], body.get("total"), body.get("next_cursor"))
 
+    async def list_samples(self, credential, *, offset: int, limit: int, filters: dict, include_total: bool,
+                           include_metadata: bool = False) -> Page:
+        params = {**filters, "offset": offset, "limit": limit, "include_total": str(include_total).lower(),
+                  "include_owner": "false", "include_metadata": str(include_metadata).lower()}
+        body = await self._get(credential, "/samples", params)
+        return Page(body["items"], body.get("total"), body.get("next_cursor"))
+
+    async def get_sample(self, credential, mfid: str) -> dict:
+        return await self._get(credential, f"/samples/{mfid}", {"include_metadata": "true", "include_owner": "false"})
+
+    async def related_samples(self, credential, mfid: str, relation: str, *, limit: int) -> Page:
+        """A sample's parents or children (relation "parents" or "children"), first page only."""
+        body = await self._get(credential, f"/samples/{mfid}/{relation}", {"limit": limit, "offset": 0, "include_owner": "false"})
+        return Page(body["items"], body.get("total"), None)
+
     async def search_datasets(self, credential, q: str, *, limit: int = 50) -> list[dict]:
         body = await self._get(credential, "/datasets/search", {"q": q, "limit": min(limit, 50)})
         return body["items"]
