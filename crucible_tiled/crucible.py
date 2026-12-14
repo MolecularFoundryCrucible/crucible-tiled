@@ -85,6 +85,17 @@ class CrucibleClient:
         body = await self._get(credential, "/samples/search", {"q": q, "limit": min(limit, 50), "include_owner": "false"})
         return body["items"]
 
+    async def list_projects(self, credential, *, offset: int, limit: int, filters: dict, include_total: bool) -> Page:
+        """The caller's projects (all of them for a platform reader); an mfid or project_id filter finds any project."""
+        params = {**filters, "offset": offset, "limit": limit, "include_total": str(include_total).lower(), "include_metadata": "true"}
+        body = await self._get(credential, "/projects", params)
+        return Page(body["items"], body.get("total"), body.get("next_cursor"))
+
+    async def search_projects(self, credential, q: str, *, limit: int = 50) -> list[dict]:
+        """Projects matching q by title or project_id, among all projects (not only the caller's), best first."""
+        body = await self._get(credential, "/projects/search", {"q": q, "limit": min(limit, 50)})
+        return body["items"]
+
     async def get_dataset(self, credential, mfid: str) -> dict:
         return await self._get(credential, f"/datasets/{mfid}", {"include_metadata": "true", "include_owner": "false"})
 

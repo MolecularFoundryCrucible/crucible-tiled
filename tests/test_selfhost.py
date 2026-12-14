@@ -371,3 +371,45 @@ def test_dataset_full_text_finds_datasets_through_their_samples(url, cfg, sample
     reader = from_uri(url, api_key=cfg["reader_key"])["datasets"]
     assert list(reader.search(FullText("PDMS stamp"))) == [cfg["dataset_b"]]  # dataset A is not shared
     assert cfg["dataset_b"] not in set(reader.search(FullText("Bare oxide control")))  # the control is not shared
+
+
+# --- projects -------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def project_id(url, cfg):
+    """The seed's project's project_id, the key under projects/ (the seed records its mfid)."""
+    projects = from_uri(url, api_key=cfg["admin_key"])["projects"]
+    matches = [key for key, p in projects.items() if p.metadata["crucible"]["unique_id"] == cfg["project_mfid"]]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_project_lists_its_datasets_and_samples(url, cfg, samples, project_id):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    project = c["projects"][project_id]
+    crucible = project.metadata["crucible"]
+    assert project_id.startswith("tiled-") and crucible["organization"] == "Tiled test"
+    assert crucible["role"] == "owner" and crucible["owner"]["unique_id"]
+    assert "email" not in str(project.metadata)
+    assert {cfg["dataset_a"], cfg["dataset_b"]} <= set(project["datasets"])  # the seed's, and any a test added
+    assert sorted(project["samples"]) == sorted(samples.values())
+    assert c["projects"][project_id.upper()].metadata["crucible"]["unique_id"] == cfg["project_mfid"]  # any case
+    arr = c[f"projects/{project_id}/datasets/{cfg['dataset_b']}/b.h5/image"]
+    numpy.testing.assert_array_equal(arr.read(), numpy.ones((32, 32), dtype="uint16"))
+
+
+def test_projects_can_be_searched_by_project_id(url, cfg, project_id):
+    c = from_uri(url, api_key=cfg["admin_key"])
+    assert list(c["projects"].search(Eq("project_id", project_id))) == [project_id]
+    assert project_id in set(c["projects"].search(FullText(project_id)))
+
+
+def test_non_member_sees_only_what_is_shared_in_a_project(url, cfg, samples, project_id):
+    reader = from_uri(url, api_key=cfg["reader_key"])
+    assert project_id not in set(reader["projects"])  # not a member
+    project = reader["projects"][project_id]  # Crucible gives any signed-in caller the basics
+    assert project.metadata["crucible"]["role"] is None
+    assert project.metadata["scientific_metadata"] == {}
+    assert list(project["datasets"]) == [cfg["dataset_b"]]
+    assert list(project["samples"]) == [samples["sample_film"]]
+    assert api_get(url, f"metadata/projects/{project_id}/datasets/{cfg['dataset_a']}", cfg["reader_key"]).status_code == 404

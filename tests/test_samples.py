@@ -49,7 +49,7 @@ def sample_calls():
 
 
 def test_root_has_samples(alice):
-    assert list(alice) == ["datasets", "samples"]
+    assert list(alice) == ["datasets", "samples", "projects"]
 
 
 def test_dataset_metadata_lists_its_samples_with_their_metadata(alice):
