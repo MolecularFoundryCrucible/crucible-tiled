@@ -11,6 +11,10 @@
         {sample mfid}/                  SampleNode          (GET /samples/{mfid}, and its parents
                                                              and children when it is the target)
           datasets/                     DatasetsContainer   (GET /datasets?sample_mfid=)
+      projects/                         ProjectsContainer   (GET /projects: the caller's projects, searchable)
+        {project_id}/                   ProjectNode         (GET /projects?project_id=)
+          datasets/                     DatasetsContainer   (GET /datasets?project_mfid=)
+          samples/                      SamplesContainer    (GET /samples?project_mfid=)
 
 Every Crucible call is made with the caller's own credential (see credentials.py),
 so Crucible's permission checks decide what each caller can see. Tiled's own
@@ -74,6 +78,16 @@ FILTER_FIELDS = {
 }
 # Tiled Eq/In keys that map onto GET /samples filter parameters.
 SAMPLE_FILTER_FIELDS = {"sample_name", "sample_type", "public", "project_id", "project_mfid", "dataset_mfid"}
+# Tiled Eq/In keys that map onto GET /projects filter parameters.
+PROJECT_FILTER_FIELDS = {"project_id"}
+# Fields kept from a Crucible project record in a node's "crucible" metadata. role is the
+# caller's own role in the project (None when not a member).
+PROJECT_FIELDS = (
+    "unique_id", "project_id", "title", "organization", "status", "role",
+    "creation_time", "modification_time", "last_activity_at",
+)
+# A project owner's public profile: Crucible never sends an email here.
+OWNER_FIELDS = ("unique_id", "first_name", "last_name", "orcid")
 # Fields kept from a Crucible sample record: in a sample node's "crucible" metadata, and in
 # the "samples" list of a dataset (with the sample's scientific_metadata).
 SAMPLE_FIELDS = (
@@ -231,13 +245,15 @@ class CrucibleTree(_StaticContainer):
             background_copy=bool(background_copy),
             remote=RemoteHDF5(route=cache._route),
         )
-        super().__init__(["datasets", "samples"], metadata={"crucible_url": crucible_url})
+        super().__init__(["datasets", "samples", "projects"], metadata={"crucible_url": crucible_url})
 
     async def _child(self, key):
         if key == "datasets":
             return DatasetsContainer(self._ctx, current_credential())
         if key == "samples":
             return SamplesContainer(self._ctx, current_credential())
+        if key == "projects":
+            return ProjectsContainer(self._ctx, current_credential())
         raise NoEntry([key])
 
 
@@ -492,6 +508,116 @@ class SampleNode(_StaticContainer):
     async def _child(self, key):
         if key == "datasets":
             return DatasetsContainer(self._ctx, self.credential, {"sample_mfid": self.mfid})
+        raise NoEntry([key])
+
+
+class ProjectsContainer(ContainerAdapter):
+    """The caller's projects, as Crucible lists them, keyed by project_id.
+
+    project_id is unique ignoring case and safe in a path (3-25 letters, digits, _ and -).
+    A project renamed in Crucible moves to its new key.
+
+    A full-text search covers every project, as Crucible's project search does, so it
+    can find projects the caller is not a member of. Inside such a project the caller
+    sees only the datasets and samples Crucible lets them read.
+    """
+
+    def __init__(self, context: Context, credential: str | None, filters: dict | None = None, text: str | None = None):
+        self._ctx = context
+        self.credential = credential
+        self.filters = filters or {}
+        self.text = text
+        super().__init__(ContainerStructure(keys=[]), metadata={})
+
+    def search(self, query):
+        if isinstance(query, FullText):
+            if self.filters or self.text:
+                raise QueryValueError("A full-text query cannot be combined with other queries yet.")
+            return ProjectsContainer(self._ctx, self.credential, text=query.text)
+        if self.text:
+            raise QueryValueError("A full-text query cannot be combined with other queries yet.")
+        if isinstance(query, (Eq, In)):
+            return ProjectsContainer(self._ctx, self.credential, _filters_for(query, self.filters, PROJECT_FILTER_FIELDS, "projects"))
+        raise QueryValueError(f"Query type {type(query).__name__} is not supported on Crucible projects.")
+
+    async def _text_results(self):
+        """Projects matching the text by title or project_id, best first: at most 50."""
+        return await _crucible(self._ctx.client.search_projects(self.credential, self.text))
+
+    async def exact_len(self):
+        if self.text:
+            return len(await self._text_results())
+        page = await _crucible(self._ctx.client.list_projects(self.credential, offset=0, limit=1, filters=self.filters, include_total=True))
+        return page.total
+
+    async def cursor_for_offset(self, offset):
+        return str(offset or 0)
+
+    async def _page(self, cursor, limit):
+        start = int(cursor or 0)
+        if self.text:
+            records = await self._text_results()
+            return records[start : start + limit], (str(start + limit) if start + limit < len(records) else None)
+        page = await _crucible(self._ctx.client.list_projects(self.credential, offset=start, limit=limit, filters=self.filters, include_total=False))
+        return page.items, (str(start + limit) if len(page.items) == limit else None)
+
+    async def keys_page(self, cursor, limit):
+        records, next_cursor = await self._page(cursor, limit)
+        return [r["project_id"] for r in records], next_cursor
+
+    async def items_page(self, cursor, limit):
+        records, next_cursor = await self._page(cursor, limit)
+        return [(r["project_id"], ProjectNode(self._ctx, self.credential, r)) for r in records], next_cursor
+
+    async def lookup_adapter(self, segments):
+        key, *rest = segments
+        if self.text:
+            # Reached through a full-text search: the project must be in its results.
+            if key.casefold() not in {r["project_id"].casefold() for r in await self._text_results()}:
+                raise NoEntry(segments)
+        if key.casefold() != self.filters.get("project_id", key).casefold():
+            raise NoEntry(segments)  # reached through an Eq search on another project_id
+        # An exact project_id lookup finds any project, as GET /projects/{ref} does: a
+        # non-member gets the basic record without scientific metadata.
+        page = await _crucible(self._ctx.client.list_projects(
+            self.credential, offset=0, limit=1, filters={**self.filters, "project_id": key}, include_total=False))
+        if not page.items:
+            raise NoEntry(segments)
+        node = ProjectNode(self._ctx, self.credential, page.items[0])
+        return await node.lookup_adapter(rest) if rest else node
+
+    def __getitem__(self, key):
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(())
+
+    def __len__(self):
+        return 0  # Tiled calls exact_len instead
+
+
+class ProjectNode(_StaticContainer):
+    """One project: its metadata, and its datasets and samples under datasets/ and samples/."""
+
+    def __init__(self, context, credential, project: dict):
+        self._ctx = context
+        self.credential = credential
+        self.mfid = project["unique_id"]
+        owner = project.get("owner") or project.get("lead")
+        metadata = {
+            "crucible": {
+                **{k: project.get(k) for k in PROJECT_FIELDS},
+                "owner": {k: owner.get(k) for k in OWNER_FIELDS} if owner else None,
+            },
+            "scientific_metadata": project.get("scientific_metadata") or {},
+        }
+        super().__init__(["datasets", "samples"], metadata=metadata)
+
+    async def _child(self, key):
+        if key == "datasets":
+            return DatasetsContainer(self._ctx, self.credential, {"project_mfid": self.mfid})
+        if key == "samples":
+            return SamplesContainer(self._ctx, self.credential, {"project_mfid": self.mfid})
         raise NoEntry([key])
 
 

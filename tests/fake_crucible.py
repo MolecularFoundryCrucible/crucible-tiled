@@ -124,6 +124,29 @@ SAMPLES = {
 }
 
 
+# Projects: alice and bob are both members of the perovskite project; only alice of the other.
+# As in Crucible, GET /projects lists the caller's projects, while any signed-in user may read a
+# project's basic record or find it by search; its scientific metadata is for members only.
+PROJECTS = {
+    "prj-perov": {"record": {"unique_id": "prj-perov", "project_id": "MF-1001", "title": "Perovskite films", "organization": "Molecular Foundry",
+                             "status": "active", "owner": {"unique_id": "usr-alice", "first_name": "Alice", "last_name": "A", "orcid": None,
+                                                           "username": "alice"},
+                             "scientific_metadata": {"funding": "BES"}},
+                  "members": {"alice": "owner", "bob": "viewer"}, "datasets": ["ds-a", "ds-b"], "samples": ["smp-sub", "smp-film"]},
+    "prj-links": {"record": {"unique_id": "prj-links", "project_id": "MF-1002", "title": "Link safety", "organization": "Molecular Foundry",
+                             "status": "active", "owner": None, "scientific_metadata": {"internal": True}},
+                  "members": {"alice": "owner"}, "datasets": ["ds-c", "ds-b"], "samples": ["smp-private"]},
+}
+
+
+def _project_out(project, user, include_metadata=True):
+    record = dict(project["record"])
+    role = project["members"].get(user)
+    record["role"] = role
+    record["scientific_metadata"] = record["scientific_metadata"] if include_metadata and role else None
+    return record
+
+
 def _sample_out(sample, include_metadata):
     record = dict(sample["record"])
     if not include_metadata:
@@ -165,10 +188,12 @@ async def record(request: Request, call_next):
 
 @app.get("/datasets")
 def list_datasets(offset: int = 0, limit: int = 100, include_total: bool = False, include_owner: bool = True,
-                  data_format: str | None = None, sample_mfid: str | None = None, mfid: list[str] | None = Query(None),
-                  authorization: str | None = Header(None)):
+                  data_format: str | None = None, sample_mfid: str | None = None, project_mfid: str | None = None,
+                  mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
     user = _user(authorization)
     rows = [d["record"] for d in DATASETS.values() if user in d["readers"]]
+    if project_mfid:
+        rows = [r for r in rows if r["unique_id"] in PROJECTS.get(project_mfid, {}).get("datasets", ())]
     if data_format:
         rows = [r for r in rows if r["data_format"] == data_format]
     if sample_mfid:
@@ -210,9 +235,11 @@ def search_metadata(q: str = Query(min_length=3), limit: int = 20, authorization
 @app.get("/samples")
 def list_samples(offset: int = 0, limit: int = 100, include_total: bool = False, include_owner: bool = True,
                  include_metadata: bool = False, sample_type: str | None = None, dataset_mfid: str | None = None,
-                 mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
+                 project_mfid: str | None = None, mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
     user = _user(authorization)
     samples = [s for s in SAMPLES.values() if user in s["readers"]]
+    if project_mfid:
+        samples = [s for s in samples if s["record"]["unique_id"] in PROJECTS.get(project_mfid, {}).get("samples", ())]
     if dataset_mfid:
         _readable(user, dataset_mfid)
         samples = [s for s in samples if dataset_mfid in s["datasets"]]
@@ -258,6 +285,38 @@ def related_samples(mfid: str, relation: str, limit: int = 100, offset: int = 0,
         raise HTTPException(404)
     rows = [_sample_out(s, False) for s in related if user in s["readers"]]
     return {"items": rows[offset : offset + limit], "total": len(rows), "limit": limit, "offset": offset}
+
+
+@app.get("/projects")
+def list_projects(offset: int = 0, limit: int = 100, include_total: bool | None = None, include_metadata: bool = False,
+                  project_id: str | None = None, mfid: list[str] | None = Query(None), authorization: str | None = Header(None)):
+    user = _user(authorization)
+    if project_id is not None or mfid:  # exact lookups find any project
+        projects = [p for p in PROJECTS.values() if (project_id is None or p["record"]["project_id"].casefold() == project_id.casefold())
+                    and (not mfid or p["record"]["unique_id"] in mfid)]
+    else:
+        projects = [p for p in PROJECTS.values() if user in p["members"]]
+    projects = sorted(projects, key=lambda p: p["record"]["project_id"])
+    rows = [_project_out(p, user, include_metadata) for p in projects]
+    return {"items": rows[offset : offset + limit], "total": None if include_total is False else len(rows),
+            "limit": limit, "offset": offset, "next_cursor": None}
+
+
+@app.get("/projects/search")
+def search_projects(q: str = Query(min_length=3, max_length=200), limit: int = 50, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    rows = [_project_out(p, user, include_metadata=False) for p in PROJECTS.values()
+            if q.lower() in p["record"]["title"].lower() or q.lower() in p["record"]["project_id"].lower()]
+    return {"items": rows[:limit], "limit": limit}
+
+
+@app.get("/projects/{ref}")
+def get_project(ref: str, include_metadata: bool = False, authorization: str | None = Header(None)):
+    user = _user(authorization)
+    project = PROJECTS.get(ref)
+    if project is None:
+        raise HTTPException(404, "Project not found")
+    return _project_out(project, user, include_metadata)
 
 
 @app.get("/datasets/{mfid}")
